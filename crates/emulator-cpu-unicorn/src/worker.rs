@@ -46,6 +46,8 @@ pub struct CpuWorker {
     identity: Identity,
     model: Model,
     owner_accounting: bool,
+    mprofile_batch: Cell<Option<MProfileBatchCallback>>,
+    external_mprofile: bool,
     board_exclusives: bool,
     execution_policy: Cell<ExecutionPolicy>,
     features: Features,
@@ -182,7 +184,20 @@ pub fn spawn_mprofile(
     )
 }
 
+/// Start an M-profile backend that must be constructed and run on a single
+/// host thread. Its architectural observations use the same owner protocol.
+pub fn spawn_mprofile_backend(
+    create: impl FnOnce() -> Result<Box<dyn Cpu>, String> + Send + 'static,
+) -> Result<CpuWorker, String> {
+    spawn_engine(
+        EngineConfig::MprofileBackend(Box::new(create)),
+        0,
+        SharedMemory::default(),
+    )
+}
+
 enum EngineConfig {
+    MprofileBackend(Box<dyn FnOnce() -> Result<Box<dyn Cpu>, String> + Send>),
     Rprofile(core::Options),
     /// An A32 core without block accounting, for tests that need a 32-bit
     /// worker with only the code-store observer installed.
@@ -197,6 +212,7 @@ enum EngineConfig {
 }
 
 enum Engine {
+    MprofileBackend(Box<dyn Cpu>),
     #[cfg(test)]
     Raw(crate::Core),
     Rprofile(core::Core),
@@ -210,6 +226,7 @@ enum Engine {
 impl Engine {
     fn cpu(&self) -> &dyn Cpu {
         match self {
+            Self::MprofileBackend(cpu) => &**cpu,
             #[cfg(test)]
             Self::Raw(cpu) => cpu,
             Self::Rprofile(cpu) => cpu,
@@ -224,7 +241,7 @@ impl Engine {
             Self::Raw(_) => Ok(()),
             Self::Rprofile(cpu) => cpu.owner_callback_parked(parked),
             Self::Aprofile(cpu) => cpu.owner_callback_parked(parked),
-            Self::Mprofile { .. } => Ok(()),
+            Self::Mprofile { .. } | Self::MprofileBackend(_) => Ok(()),
         }
     }
 
@@ -269,7 +286,7 @@ fn spawn_engine(
         #[cfg(test)]
         EngineConfig::Armv7a => Model::CortexA7,
         EngineConfig::Aprofile { .. } => Model::ArmV8A,
-        EngineConfig::Mprofile { .. } => Model::CortexM4,
+        EngineConfig::Mprofile { .. } | EngineConfig::MprofileBackend(_) => Model::CortexM4,
     };
     let owner_accounting = matches!(
         config,
@@ -283,12 +300,13 @@ fn spawn_engine(
             board_exclusives: true
         }
     );
+    let external_mprofile = matches!(config, EngineConfig::MprofileBackend(_));
     let worker_memory = memory.clone();
     let (commands, command_rx) = mpsc::channel();
     let (event_tx, events) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::channel();
     let worker = thread::Builder::new()
-        .name(format!("unicorn-{model:?}"))
+        .name(format!("emulator-{model:?}"))
         .spawn(move || {
             serve(
                 config,
@@ -312,7 +330,7 @@ fn spawn_engine(
         Ok(ready) => {
             let mut features = ready.features;
             features.asynchronous_runs = true;
-            if model == Model::CortexM4 {
+            if model == Model::CortexM4 && !external_mprofile {
                 features.instruction_progress = !owner_accounting;
             }
             Ok(CpuWorker {
@@ -327,6 +345,8 @@ fn spawn_engine(
                 identity: ready.identity,
                 model,
                 owner_accounting,
+                mprofile_batch: Cell::new(None),
+                external_mprofile,
                 board_exclusives,
                 execution_policy: Cell::new(ExecutionPolicy::Exact),
                 features,
@@ -371,6 +391,7 @@ enum Message {
     Run {
         id: u64,
         request: Run,
+        mprofile_batch: bool,
     },
     CallbackResponse {
         id: u64,
@@ -402,6 +423,7 @@ enum Event {
 }
 
 enum CallbackCall {
+    MProfile(MProfileObservation),
     MmioRead {
         offset: u64,
         size: u32,
@@ -450,10 +472,11 @@ enum WorkerCallbackCounter {
     Fault,
     Classify,
     Restart,
+    MProfile,
 }
 
 impl WorkerCallbackCounter {
-    const COUNT: usize = Self::Restart as usize + 1;
+    const COUNT: usize = Self::MProfile as usize + 1;
     const ALL: [Self; Self::COUNT] = [
         Self::MmioRead,
         Self::MmioWrite,
@@ -465,10 +488,12 @@ impl WorkerCallbackCounter {
         Self::Fault,
         Self::Classify,
         Self::Restart,
+        Self::MProfile,
     ];
 
     fn for_call(call: &CallbackCall) -> Self {
         match call {
+            CallbackCall::MProfile(_) => Self::MProfile,
             CallbackCall::MmioRead { .. } => Self::MmioRead,
             CallbackCall::MmioWrite { .. } => Self::MmioWrite,
             CallbackCall::Instruction { .. } => Self::Instruction,
@@ -494,12 +519,13 @@ impl WorkerCallbackCounter {
             Self::Fault => "worker_callback_fault",
             Self::Classify => "worker_callback_classify",
             Self::Restart => "worker_callback_restart",
+            Self::MProfile => "worker_callback_mprofile",
         }
     }
 }
 
-#[derive(Clone, Copy)]
 enum CallbackResult {
+    MProfile(Result<MProfileAction, ExecutionError>),
     Unit,
     U64(u64),
     Bool(bool),
@@ -531,6 +557,7 @@ enum Operation {
     Unmap(u64, usize),
     Protect(u64, usize, u32),
     InvalidateCode(Option<(u64, u64)>),
+    RevalidateCode,
     TightenInstructionLimit(u64),
     Progress,
     Stop,
@@ -727,7 +754,7 @@ impl Operation {
             Self::WatchStores(_, _) => WorkerRpcCounter::WatchStores,
             Self::HookWatched(_, _) => WorkerRpcCounter::HookWatched,
             Self::PreciseStorePc(_) => WorkerRpcCounter::PreciseStorePc,
-            Self::BackingPointer(_, _)
+            Self::BackingPointer(_, _) | Self::RevalidateCode
             | Self::MemoryRestartBoundary(_)
             | Self::TranslationHooks(_)
             | Self::CodeStore(_)
@@ -1097,8 +1124,19 @@ fn serve(
             code_store: RefCell::new(None),
     });
     let engine = (|| -> Result<Engine, String> {
+        let config = match config {
+            EngineConfig::MprofileBackend(create) => {
+                let cpu = create()?;
+                if cpu.model() != Model::CortexM4 {
+                    return Err("M-profile worker requires a Cortex-M4 backend".into());
+                }
+                return Ok(Engine::MprofileBackend(cpu));
+            }
+            other => other,
+        };
         let raw = Library::linked()?.open(model, cache_bytes)?;
         Ok(match config {
+            EngineConfig::MprofileBackend(_) => unreachable!(),
             #[cfg(test)]
             EngineConfig::Armv7a => Engine::Raw(raw),
             EngineConfig::Rprofile(options) => Engine::Rprofile(core::Core::new_parallel_worker(
@@ -1176,9 +1214,21 @@ fn serve(
             Message::Request { operation, reply } => {
                 let _ = reply.send(dispatch(&context, &engine, operation));
             }
-            Message::Run { id, request } => {
+            Message::Run { id, request, mprofile_batch } => {
                 context.callback_error.borrow_mut().take();
-                let mut result = engine.run(request);
+                let mut result = if mprofile_batch {
+                    cpu.run_mprofile_batch(request, &mut |observation| {
+                        if context.pause_requested.load(Ordering::Acquire) != 0 {
+                            return Ok(MProfileAction::Stop);
+                        }
+                        match context.wait_callback(0, CallbackCall::MProfile(observation)) {
+                            CallbackResult::MProfile(action) => action,
+                            _ => Err("M-profile worker observer disconnected".into()),
+                        }
+                    })
+                } else {
+                    engine.run(request)
+                };
                 if let Some(error) = context.callback_error.borrow_mut().take() {
                     result = Err(ExecutionError::Backend(error));
                 }
@@ -1346,6 +1396,10 @@ fn dispatch(context: &WorkerLoop, engine: &Engine, operation: Operation) -> Resu
         }
         Operation::InvalidateCode(range) => {
             cpu.invalidate_code(range)?;
+            Value::Unit
+        }
+        Operation::RevalidateCode => {
+            cpu.revalidate_code()?;
             Value::Unit
         }
         Operation::TightenInstructionLimit(total) => {
@@ -1599,6 +1653,17 @@ impl CpuWorker {
         Ok(id)
     }
     fn service_callback(&self, callback: usize, call: CallbackCall) -> CallbackResult {
+        if let CallbackCall::MProfile(observation) = call {
+            let Some(callback) = self.mprofile_batch.get() else {
+                return CallbackResult::Error;
+            };
+            self.callback_depth.set(self.callback_depth.get() + 1);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                (callback.observe)(callback.data, observation)
+            }));
+            self.callback_depth.set(self.callback_depth.get() - 1);
+            return result.map_or(CallbackResult::Error, CallbackResult::MProfile);
+        }
         let entry = self
             .callbacks
             .borrow()
@@ -1721,6 +1786,50 @@ impl CpuWorker {
         result.unwrap_or(CallbackResult::Error)
     }
 
+    fn start(&self, request: Run, observer: Option<MProfileBatchCallback>) -> Result<RunToken, ExecutionError> {
+        if self.running.get() {
+            return Err(ExecutionError::Backend(
+                "nested Unicorn worker execution is refused".into(),
+            ));
+        }
+        let id = self.next_run.get();
+        self.next_run.set(id.wrapping_add(1).max(1));
+        let run = RunToken::new(self.identity, id);
+        self.pause_requested.store(0, Ordering::Release);
+        self.stopped_progress.set(None);
+        self.stopped_pc.set(None);
+        self.stopped_pstate.set(None);
+        self.loop_window.set(None);
+        self.pending_callback.borrow_mut().take();
+        self.run_result.borrow_mut().take();
+        self.mprofile_batch.set(observer);
+        if self.commands.send(Message::Run { id, request, mprofile_batch: observer.is_some() }).is_err() {
+            self.mprofile_batch.set(None);
+            return Err(ExecutionError::Backend(
+                "Unicorn CPU worker disconnected".into(),
+            ));
+        }
+        self.active_run.set(Some(run));
+        self.running.set(true);
+        Ok(run)
+    }
+
+    fn wait_for_run(&self, run: RunToken) -> Result<Exit, ExecutionError> {
+        let previous = self.ordered_run.replace(true);
+        let result = (|| {
+            loop {
+                match self.receive_run_event(run, true)? {
+                    RunStatus::Running => continue,
+                    RunStatus::CallbackPending => self.service_pending_callback(run)?,
+                    RunStatus::Complete(result) => return result,
+                }
+            }
+        })();
+        self.ordered_run.set(previous);
+        self.mprofile_batch.set(None);
+        result
+    }
+
     fn validate_run(&self, run: RunToken) -> Result<(), ExecutionError> {
         if run.owner() != self.identity || self.active_run.get() != Some(run) {
             return Err(ExecutionError::Backend(
@@ -1766,6 +1875,7 @@ impl CpuWorker {
                 pstate,
             } if id == run.sequence() => {
                 self.running.set(false);
+                self.mprofile_batch.set(None);
                 self.stopped_progress.set(progress);
                 self.stopped_pc.set(pc);
                 self.stopped_pstate.set(pstate);
@@ -2077,30 +2187,39 @@ impl Cpu for CpuWorker {
     fn invalidate_code(&self, range: Option<(u64, u64)>) -> Result<(), String> {
         self.unit(Operation::InvalidateCode(range))
     }
+    fn revalidate_code(&self) -> Result<(), String> {
+        self.unit(Operation::RevalidateCode)
+    }
     fn start_run(&self, request: Run) -> Result<RunToken, ExecutionError> {
-        if self.running.get() {
-            return Err(ExecutionError::Backend(
-                "nested Unicorn worker execution is refused".into(),
-            ));
+        self.start(request, None)
+    }
+    unsafe fn start_mprofile_batch(
+        &self,
+        request: Run,
+        callback: MProfileBatchCallback,
+    ) -> Result<RunToken, ExecutionError> {
+        if !self.external_mprofile {
+            return Err("worker does not support M-profile batches".into());
         }
-        let id = self.next_run.get();
-        self.next_run.set(id.wrapping_add(1).max(1));
-        let run = RunToken::new(self.identity, id);
-        self.pause_requested.store(0, Ordering::Release);
-        self.stopped_progress.set(None);
-        self.stopped_pc.set(None);
-        self.stopped_pstate.set(None);
-        self.loop_window.set(None);
-        self.pending_callback.borrow_mut().take();
-        self.run_result.borrow_mut().take();
-        if self.commands.send(Message::Run { id, request }).is_err() {
-            return Err(ExecutionError::Backend(
-                "Unicorn CPU worker disconnected".into(),
-            ));
+        self.start(request, Some(callback))
+    }
+    fn run_mprofile_batch(
+        &self,
+        request: Run,
+        observe: &mut MProfileObserver<'_>,
+    ) -> Result<Exit, ExecutionError> {
+        unsafe fn observe_local(data: *mut c_void, event: MProfileObservation) -> Result<MProfileAction, ExecutionError> {
+            let observe = unsafe { &mut *data.cast::<&mut MProfileObserver<'_>>() };
+            observe(event)
         }
-        self.active_run.set(Some(run));
-        self.running.set(true);
-        Ok(run)
+        let mut observe = observe;
+        let callback = MProfileBatchCallback {
+            observe: observe_local,
+            data: (&mut observe as *mut &mut MProfileObserver<'_>).cast(),
+        };
+        // The local observer stays on this stack until the worker exits.
+        let run = unsafe { self.start_mprofile_batch(request, callback) }?;
+        self.wait_for_run(run)
     }
 
     fn poll_run(&self, run: RunToken) -> Result<RunStatus, ExecutionError> {
@@ -2114,7 +2233,9 @@ impl Cpu for CpuWorker {
             // The accounting flag is only sampled by the hook and at a block
             // entry. A core looping through translated blocks notices the
             // engine's own wakeup instead, which every block entry tests.
-            Library::request_pause(self.identity).map_err(ExecutionError::Backend)?;
+            if !self.external_mprofile {
+                Library::request_pause(self.identity).map_err(ExecutionError::Backend)?;
+            }
         }
         Ok(())
     }
@@ -2237,19 +2358,8 @@ impl Cpu for CpuWorker {
     }
 
     fn run(&self, request: Run) -> Result<Exit, ExecutionError> {
-        let previous = self.ordered_run.replace(true);
-        let result = (|| {
-            let run = self.start_run(request)?;
-            loop {
-                match self.receive_run_event(run, true)? {
-                    RunStatus::Running => continue,
-                    RunStatus::CallbackPending => self.service_pending_callback(run)?,
-                    RunStatus::Complete(result) => return result,
-                }
-            }
-        })();
-        self.ordered_run.set(previous);
-        result
+        let run = self.start_run(request)?;
+        self.wait_for_run(run)
     }
     fn tighten_instruction_limit(&self, total: u64) -> Result<(), String> {
         if self.callback_depth.get() != 0 {
