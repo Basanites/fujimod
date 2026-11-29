@@ -465,6 +465,14 @@ impl Cpu for Core {
         e.reset();
         e.cpu.stop()
     }
+    fn stop_after_current_block(&self) -> Result<(), String> {
+        let e = &self.execution;
+        if e.pending_interrupts.is_none() || e.policy.get() != ExecutionPolicy::Interactive {
+            return Err("block stop requires an Interactive A-profile window worker".into());
+        }
+        e.pause_requested.as_ref().unwrap().store(1, Ordering::Release);
+        Ok(())
+    }
     fn stop_before_instruction(&self) -> Result<(), String> {
         let e = &self.execution;
         if !e.active.get() || !e.at_instruction.get() || e.stopped.get() {

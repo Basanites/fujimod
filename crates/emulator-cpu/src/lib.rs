@@ -129,7 +129,9 @@ pub enum RunStatus {
 }
 #[derive(Default)]
 struct WakeupState {
-    generation: Mutex<u64>,
+    generation: AtomicU64,
+    waiters: AtomicU32,
+    park: Mutex<()>,
     changed: Condvar,
 }
 /// Lossless event notification shared by the owner and asynchronous CPUs.
@@ -137,34 +139,71 @@ struct WakeupState {
 pub struct RunWakeup(Arc<WakeupState>);
 impl RunWakeup {
     pub fn generation(&self) -> u64 {
-        *self
-            .0
-            .generation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.0.generation.load(Ordering::Acquire)
     }
     pub fn notify(&self) {
-        let mut generation = self
-            .0
-            .generation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *generation = generation.wrapping_add(1);
-        self.0.changed.notify_all();
+        self.0.generation.fetch_add(1, Ordering::SeqCst);
+        if self.0.waiters.load(Ordering::SeqCst) != 0 {
+            // Cross the same lock as the waiter's check-to-park transition.
+            let park = self
+                .0
+                .park
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            drop(park);
+            self.0.changed.notify_all();
+        }
     }
     pub fn wait_for_change(&self, observed: u64) {
-        let mut generation = self
+        if self.generation() != observed {
+            return;
+        }
+        let mut park = self
             .0
-            .generation
+            .park
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while *generation == observed {
-            generation = self
+        // Either notify sees the registration, or this check sees its new
+        // generation. Keep the wait registered across spurious wakeups.
+        self.0.waiters.fetch_add(1, Ordering::SeqCst);
+        while self.0.generation.load(Ordering::SeqCst) == observed {
+            park = self
                 .0
                 .changed
-                .wait(generation)
+                .wait(park)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+        self.0.waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod run_wakeup_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn a_notification_during_the_check_to_park_transition_is_not_lost() {
+        let wakeup = RunWakeup::default();
+        let (ready, await_ready) = mpsc::sync_channel(0);
+        let (changed, await_changed) = mpsc::sync_channel(0);
+        let reader = wakeup.clone();
+        let worker = std::thread::spawn(move || {
+            for _ in 0..128 {
+                let observed = reader.generation();
+                ready.send(observed).unwrap();
+                reader.wait_for_change(observed);
+                changed.send(reader.generation()).unwrap();
+            }
+        });
+        let timeout = Duration::from_secs(3);
+        for _ in 0..128 {
+            let observed = await_ready.recv_timeout(timeout).unwrap();
+            wakeup.notify();
+            assert_eq!(await_changed.recv_timeout(timeout).unwrap(), observed + 1);
+        }
+        worker.join().unwrap();
     }
 }
 /// Instruction accounting behavior selected by the execution owner.
@@ -356,14 +395,15 @@ pub trait SharedMmio: Send + Sync {
 
 /// Interrupt-controller system registers accessed directly by their CPU worker.
 pub trait InterruptRegisterPort: Send + Sync {
-    /// Returns the value and whether the scheduler must reconsider software interrupt work.
+    /// Returns the value and whether the scheduler must reconsider software
+    /// interrupt work. None asks the scheduler to retry an unstarted access.
     fn access(
         &self,
         register: u16,
         value: Option<u64>,
         el3: bool,
         non_secure: bool,
-    ) -> Result<(u64, bool), String>;
+    ) -> Result<Option<(u64, bool)>, String>;
 }
 /// A device-published register value or bounded FIFO word that can be read
 /// directly by an execution backend. Clocked values are evaluated against an
@@ -1176,6 +1216,10 @@ pub trait Cpu {
         None
     }
     fn stop(&self) -> Result<(), String>;
+    /// Ask a window worker to stop at its next translated block entry.
+    fn stop_after_current_block(&self) -> Result<(), String> {
+        Err("CPU does not support stopping after a window block".into())
+    }
     /// Explicit isolated-call interception: omit the current instruction entry.
     /// Valid only inside an instruction observer, before any guest effects.
     fn stop_before_instruction(&self) -> Result<(), String> {

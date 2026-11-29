@@ -180,6 +180,14 @@ impl WindowServices {
         assert!(self.gic.set(gic).is_ok());
     }
 
+    pub(super) fn maps_gic(&self, core: usize, base: u64, bytes: usize) -> bool {
+        self.gic.get().is_some_and(|gic| gic.maps(core, base, bytes))
+    }
+
+    pub(super) fn set_gic_cohort(&self, admitted: Option<bool>) -> Result<(), String> {
+        self.gic.get().map_or(Ok(()), |gic| gic.set_cohort(admitted))
+    }
+
     pub(super) fn begin(
         &self,
         dma: DmaView,
@@ -316,6 +324,7 @@ pub(super) struct Port {
     pub(super) routes: Vec<Route>,
     pub(super) core: usize,
     pub(super) base: u64,
+    pub(super) interrupts: bool,
 }
 impl SharedMmio for Port {
     fn access_on(
@@ -327,6 +336,17 @@ impl SharedMmio for Port {
         value: Option<u64>,
     ) -> Option<Result<u64, String>> {
         let address = self.base.checked_add(offset)?;
+        if self.interrupts
+            && let Some(gic) = self.services.current.read().unwrap().as_ref().and_then(|window| window.gic.as_ref())
+            && let Some(result) = gic.mmio(self.core, address, u8::try_from(size).ok()?, value)
+        {
+            return Some(result.and_then(|(word, changed)| {
+                if changed {
+                    cpu.stop_after_current_block()?;
+                }
+                Ok(word)
+            }));
+        }
         super::mprofile::window::access(cpu, tick, address, size, value)
             .or_else(|| self.access(tick, offset, size, value))
     }

@@ -3266,16 +3266,24 @@ mod tests {
 
     #[test]
     fn window_worker_commits_gic_register_accesses_before_yielding() {
-        struct Port(thread::ThreadId);
+        struct Port(thread::ThreadId, std::sync::atomic::AtomicBool);
         impl InterruptRegisterPort for Port {
             fn access(&self, register: u16, value: Option<u64>, el3: bool, non_secure: bool)
-                -> Result<(u64, bool), String>
+                -> Result<Option<(u64, bool)>, String>
             {
                 assert_ne!(thread::current().id(), self.0);
                 assert!(!el3 && non_secure);
                 match register {
-                    0xc230 => { assert_eq!(value, None); Ok((0x1234, false)) }
-                    0xc661 => { assert_eq!(value, Some(0x1234)); Ok((0, true)) }
+                    0xc230 => {
+                        assert_eq!(value, None);
+                        Ok((!self.1.swap(false, Ordering::Relaxed)).then_some((0x1234, false)))
+                    }
+                    0xc661 => { assert_eq!(value, Some(0x1234)); Ok(Some((0, true))) }
+                    0xc65d => {
+                        assert_eq!(value, Some(0x1234));
+                        self.1.store(true, Ordering::Relaxed);
+                        Ok(Some((0, true)))
+                    }
                     _ => panic!("register unexpectedly reached the worker"),
                 }
             }
@@ -3283,21 +3291,25 @@ mod tests {
         let cpu = spawn_window_aprofile(1 << 20, SharedMemory::default(), code::CodeTracker::default())
             .unwrap();
         cpu.set_execution_policy(ExecutionPolicy::Interactive).unwrap();
-        cpu.set_interrupt_register_port(Arc::new(Port(thread::current().id()))).unwrap();
+        cpu.set_interrupt_register_port(Arc::new(Port(thread::current().id(), Default::default()))).unwrap();
         cpu.map_zeroed(0x1000, 4096, 7).unwrap();
         cpu.write_register(Register::Pstate, &0x3c5u64.to_le_bytes()).unwrap();
         cpu.write_register(SCR_EL3, &1u64.to_le_bytes()).unwrap();
         let sgi = 0xd500_0000 | 0xc65d << 5;
         let pmr = 0xd520_0000 | 0xc230 << 5;
         let eoi = 0xd500_0000 | 0xc661 << 5;
-        write_words(&cpu, 0x1000, &[pmr, eoi, sgi]);
+        write_words(&cpu, 0x1000, &[pmr, eoi, sgi, pmr]);
         let run = |begin| cpu.run(Run { begin, until: None, watchdog_us: 0, instructions: Some(8) }).unwrap();
         assert!(matches!(run(0x1000), Exit::Stopped));
         assert_eq!(read_scalar(&cpu, Register::X(0)), Some(0x1234));
         assert_eq!(cpu.instruction_progress(), Some(2));
         assert_eq!(read_scalar(&cpu, Register::Pc), Some(0x1008));
-        assert!(matches!(run(0x1008), Exit::BeforeInstruction(word) if word == sgi));
+        assert!(matches!(run(0x1008), Exit::Stopped));
+        assert_eq!(cpu.instruction_progress(), Some(1));
+        assert_eq!(read_scalar(&cpu, Register::Pc), Some(0x100c));
+        assert!(matches!(run(0x100c), Exit::Stopped));
         assert_eq!(cpu.instruction_progress(), Some(0));
+        assert_eq!(read_scalar(&cpu, Register::Pc), Some(0x100c));
     }
 
     #[test]

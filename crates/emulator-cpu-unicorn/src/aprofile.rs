@@ -1087,7 +1087,8 @@ impl Execution {
             self.reset();
             return self.cpu.stop();
         }
-        self.count.set(self.count.get() + 1);
+        let before = self.count.get();
+        self.count.set(before + 1);
         self.at_instruction.set(true);
         let traced = self.trace.borrow().is_some();
         for (_, hook) in self.index.borrow().instructions.at(address) {
@@ -1122,7 +1123,7 @@ impl Execution {
             self.coherent_instruction(address)?;
         }
         if traced
-            && !matches!(self.exit.get(), Some(Exit::BeforeInstruction(_)))
+            && self.count.get() > before
             && let Some(trace) = self.trace.borrow_mut().as_mut()
         {
             trace.push(address);
@@ -1139,9 +1140,7 @@ impl Execution {
         let port = self.interrupt_registers.borrow();
         let Some(port) = port.as_ref() else { return Ok(false) };
         let register = ((word >> 5) & 0xffff) as u16;
-        // The owner establishes the block grants before software interrupt
-        // delivery. Keep SGI generation at that scheduling boundary.
-        if !arm64::interrupt_controller_register(register) || matches!(register, 0xc65d..=0xc65f) {
+        if !arm64::interrupt_controller_register(register) {
             return Ok(false);
         }
         let pstate = self.scalar(Register::Pstate)?;
@@ -1156,7 +1155,12 @@ impl Execution {
             Some(self.scalar(Register::X(source))?)
         };
         let scr = Register::Arm64System(arm::SystemRegister::from_encoding(0xf088));
-        let (result, changed) = port.access(register, value, pstate & 12 == 12, self.scalar(scr)? & 1 != 0)?;
+        let Some((result, changed)) = port.access(register, value, pstate & 12 == 12, self.scalar(scr)? & 1 != 0)? else {
+            self.count.set(self.count.get() - 1);
+            self.exit.set(Some(Exit::Stopped));
+            self.cpu.stop()?;
+            return Ok(true);
+        };
         if read && source != 31 {
             self.cpu.write_register(Register::X(source), &result.to_le_bytes())?;
         }

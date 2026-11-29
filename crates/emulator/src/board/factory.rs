@@ -706,7 +706,7 @@ impl Graph {
                 let pins = cpus.iter().take(map.cores).map(|cpu| {
                     cpu.interrupt_pins().ok_or("windowed GIC needs atomic processor pins")
                 }).collect::<Result<Vec<_>, _>>()?;
-                let gic = super::interrupts::shared::SharedGic::new(map.gic, pins);
+                let gic = super::interrupts::shared::SharedGic::new(map.gic, pins, map.registers);
                 (Some(InterruptMap { gic: Box::new(gic.clone()), ..map }), Some(gic))
             }
             (_, interrupts) => (interrupts, None),

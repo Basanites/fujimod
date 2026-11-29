@@ -1485,10 +1485,13 @@ impl Board {
             let routes = self.state.borrow().bus.worker_routes(physical, bytes);
             let local = is_m4 && physical < mprofile::window::END
                 && physical.saturating_add(bytes as u64) > mprofile::window::BASE;
-            (local || !routes.is_empty()).then(|| std::sync::Arc::new(parallel_bus::Port {
+            let interrupts = cpu.model() == fujimod_emulator_cpu::Model::ArmV8A
+                && self.window_services.maps_gic(core, physical, bytes);
+            (local || interrupts || !routes.is_empty()).then(|| std::sync::Arc::new(parallel_bus::Port {
                 routes,
                 core,
                 base: physical,
+                interrupts,
                 services: self.window_services.clone(),
             }))
         });

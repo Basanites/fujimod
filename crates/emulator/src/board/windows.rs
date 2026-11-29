@@ -5,12 +5,31 @@ use fujimod_emulator_cpu::{
     RunCohort, RunStatus, RunToken, RunTurn, arm::thumb,
 };
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // Software interrupts coordinate CPUs that may briefly spin with IRQs masked.
 // Give each runnable A-profile processor short, nonoverlapping grants while
 // that hardware work is live.
 const SOFTWARE_INTERRUPT_GRANT: u64 = 256;
+fn poll_for_window_progress(wakeup: &fujimod_emulator_cpu::RunWakeup, generation: u64) {
+    if wakeup.generation() != generation {
+        return;
+    }
+    // Many window exits arrive before the cost of a park and wake. Longer
+    // guest slices still use the blocking notification path.
+    let until = Instant::now() + Duration::from_micros(40);
+    loop {
+        for _ in 0..32 {
+            if wakeup.generation() != generation {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        if Instant::now() >= until {
+            return;
+        }
+    }
+}
 
 struct MProfileContext<'a> {
     state: &'a RefCell<State>,
@@ -119,6 +138,8 @@ impl Board {
             }
         };
         #[cfg(not(target_os = "emscripten"))]
+        let interrupt_delivery = self.window_services.set_gic_cohort(None);
+        #[cfg(not(target_os = "emscripten"))]
         drop(exclusive_window);
         let mut state = self.state.borrow_mut();
         let epoch = state.parallel.take().unwrap();
@@ -152,6 +173,8 @@ impl Board {
             state.finish_window(&self.cpus, end, epoch.dma)
         });
         result?;
+        #[cfg(not(target_os = "emscripten"))]
+        interrupt_delivery?;
         settlement?;
         self.interactive_windows
             .set(self.interactive_windows.get().saturating_add(1));
@@ -263,6 +286,8 @@ impl Board {
                 .collect::<Vec<_>>()
         };
         let bounded = self.state.borrow().software_interrupt_work();
+        #[cfg(not(target_os = "emscripten"))]
+        self.window_services.set_gic_cohort(Some(bounded))?;
         let peers = self
             .cpus
             .iter()
@@ -420,6 +445,7 @@ impl Board {
                 return failure.or(error).map_or(Ok(boundary_change), Err);
             }
             if !made_progress {
+                poll_for_window_progress(&self.run_wakeup, generation);
                 self.run_wakeup.wait_for_change(generation);
             }
         }
