@@ -316,7 +316,14 @@ impl Cpu for Core {
                 && request.instructions.is_some(),
         );
         e.count.set(0);
-        unsafe { (*e.record.as_ptr()).enabled = if e.coarse() { 2 } else { 1 } };
+        let accounting = if e.turn.borrow().is_some() {
+            0
+        } else if e.coarse() {
+            2
+        } else {
+            1
+        };
+        unsafe { (*e.record.as_ptr()).enabled = accounting };
         e.reset();
         e.update_guest_tick()?;
         e.cap.set(
