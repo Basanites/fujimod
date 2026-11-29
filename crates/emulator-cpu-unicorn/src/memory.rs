@@ -130,7 +130,7 @@ struct State {
     views: Vec<View>,
     bindings: Vec<View>,
     pages: HashMap<usize, Page>,
-    watches: Vec<(usize, u64)>,
+    watches: HashMap<usize, Vec<u64>>,
     invalidations: Vec<Invalidation>,
     active: HashSet<usize>,
     run_policies: HashMap<usize, (ExecutionPolicy, bool)>,
@@ -470,7 +470,7 @@ impl Memory {
         let mut s = self.state();
         s.views.retain(|v| v.core != core);
         s.bindings.retain(|v| v.core != core);
-        s.watches.retain(|(id, _)| *id != core);
+        s.watches.remove(&core);
         s.invalidations
             .retain(|invalidation| invalidation.core != core);
         s.cores[core] = false;
@@ -498,9 +498,6 @@ impl Memory {
             Self::watch_aliases(&[view], base, page.watches, watches);
         }
         s.views.push(view);
-        let capacity = s.views.len() * 4;
-        let len = s.watches.len();
-        s.watches.reserve(capacity.saturating_sub(len));
     }
     pub(crate) fn unmap(&self, core: usize, address: u64, bytes: usize) {
         Self::remove_range(&mut self.state().views, core, address, bytes);
@@ -538,8 +535,9 @@ impl Memory {
             i += 1;
         }
     }
-    fn watch_aliases(views: &[View], base: usize, watches: u8, out: &mut Vec<(usize, u64)>) {
+    fn watch_aliases(views: &[View], base: usize, watches: u8, out: &mut HashMap<usize, Vec<u64>>) -> bool {
         let granule = WATCH_BYTES as u64;
+        let mut queued = false;
         for block in 0..WATCHES_PER_PAGE {
             if watches & (1 << block) == 0 {
                 continue;
@@ -551,10 +549,12 @@ impl Memory {
                 if begin < end {
                     let first = (view.address + (begin - view.pointer) as u64) / granule;
                     let last = (view.address + (end - view.pointer - 1) as u64) / granule;
-                    out.extend((first..=last).map(|page| (view.core, page * granule)));
+                    out.entry(view.core).or_default().extend((first..=last).map(|page| page * granule));
+                    queued = true;
                 }
             }
         }
+        queued
     }
     fn invalidation_aliases(views: &[View], backing: usize, out: &mut Vec<Invalidation>) {
         for v in views {
@@ -647,7 +647,7 @@ impl Memory {
             invalidations,
             ..
         } = &mut *s;
-        let old = watches.len();
+        let mut queued = false;
         for chunk in Chunks::new(views, core, address, bytes, true)? {
             let (pointer, bytes) = chunk?;
             let mut cursor = pointer;
@@ -671,7 +671,7 @@ impl Memory {
                 let added = mask & !page.watches;
                 if added != 0 {
                     page.watches |= added;
-                    Self::watch_aliases(views, base, added, watches);
+                    queued |= Self::watch_aliases(views, base, added, watches);
                 }
                 if pages.len() != page_count {
                     let capacity = pages.len().saturating_mul(cores.len());
@@ -680,7 +680,7 @@ impl Memory {
                 cursor = page_end;
             }
         }
-        Ok(watches.len() != old)
+        Ok(queued)
     }
     fn mark_code_range(bits: &mut [u64; 64], begin: usize, end: usize) {
         let mut offset = begin;
@@ -702,10 +702,8 @@ impl Memory {
             let next = {
                 let local = self.local.cores.borrow();
                 let mut s = self.state();
-                let position = s.watches.iter().rposition(|(id, _)| local.contains_key(id));
-                position.map(|position| {
-                    let (id, page) = s.watches.swap_remove(position);
-                    (local.get(&id).and_then(Weak::upgrade), page)
+                local.iter().find_map(|(id, core)| {
+                    s.watches.get_mut(id).and_then(Vec::pop).map(|page| (core.upgrade(), page))
                 })
             };
             let Some((core, page)) = next else {
@@ -1027,10 +1025,8 @@ mod tests {
         assert!(memory.note_code(0, 0x13fe, 4).unwrap());
         assert!(!memory.note_code(0, 0x1400, 2).unwrap());
         memory.map(1, 0x8400, backing, 4096, None);
-        assert_eq!(
-            memory.state().watches,
-            [(0, 0x1000), (0, 0x1400), (1, 0x8400), (1, 0x8800)]
-        );
+        assert_eq!(memory.state().watches[&0], [0x1000, 0x1400]);
+        assert_eq!(memory.state().watches[&1], [0x8400, 0x8800]);
         assert!(!memory.written(1, 0x8c00, 4).unwrap());
         assert!(memory.written(1, 0x8800, 1).unwrap());
         assert!(!memory.note_code(0, 0x13fe, 4).unwrap());
