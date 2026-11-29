@@ -1360,7 +1360,12 @@ unsafe fn written(access: Access, address: u64, size: i32, value: i64, data: *mu
                 }
             }
         }
-        if e.memory.guest_store(e.id.get(), address, size as usize)? {
+        let changed = if e.pending_interrupts.is_some() && e.policy.get() == ExecutionPolicy::Interactive {
+            e.memory.window_guest_store(e.id.get(), address, size as usize)?
+        } else {
+            e.memory.guest_store(e.id.get(), address, size as usize)?
+        };
+        if changed {
             e.cpu.request_restart()?;
         }
         if !e.index.borrow().stores.at(address).is_empty() {

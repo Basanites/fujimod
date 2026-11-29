@@ -3272,15 +3272,24 @@ mod tests {
             cpu.set_execution_policy(ExecutionPolicy::Interactive).unwrap();
             cpu
         }).collect();
-        let tokens: Vec<_> = cpus.iter().map(|cpu| cpu.start_run(Run {
-            begin: CODE, until: Some(DONE), watchdog_us: 0, instructions: Some(2_000_000),
-        }).unwrap()).collect();
-        for (core, (cpu, token)) in cpus.iter().zip(tokens).enumerate() {
-            poll_to_completion(cpu, token).unwrap();
-            let mut pc = [0; 8];
-            cpu.read_register(Register::Pc, &mut pc).unwrap();
-            assert_eq!(u64::from_le_bytes(pc), DONE, "core {core} did not finish the rendezvous");
+        let mut pcs = [CODE; 4];
+        for _ in 0..20 {
+            let runs: Vec<_> = cpus.iter().zip(pcs).map(|(cpu, begin)| {
+                (begin != DONE).then(|| cpu.start_run(Run {
+                    begin, until: Some(DONE), watchdog_us: 0, instructions: Some(100_000),
+                }).unwrap())
+            }).collect();
+            for ((cpu, token), pc) in cpus.iter().zip(runs).zip(&mut pcs) {
+                if let Some(token) = token {
+                    poll_to_completion(cpu, token).unwrap();
+                    *pc = read_scalar(cpu, Register::Pc).unwrap();
+                }
+            }
+            if pcs == [DONE; 4] {
+                break;
+            }
         }
+        assert_eq!(pcs, [DONE; 4], "a core did not finish the rendezvous");
         let mut flags = [0; 16];
         cpus[0].read_memory(PHYSICAL, &mut flags).unwrap();
         assert_eq!(flags, [200u32.to_le_bytes(); 4].concat().as_slice());

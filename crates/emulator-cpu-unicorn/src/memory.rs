@@ -41,6 +41,7 @@ impl Hasher for IntegerHasher {
 pub(crate) type HashMap<K, V> = StdMap<K, V, BuildHasherDefault<IntegerHasher>>;
 type HashSet<K> = StdSet<K, BuildHasherDefault<IntegerHasher>>;
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy)]
@@ -146,6 +147,9 @@ pub struct SharedMemory {
     /// `invalidations.len()`, republished whenever the state lock is released,
     /// so the per-block check for pending invalidations takes no lock.
     pending: Arc<std::sync::atomic::AtomicUsize>,
+    // A processor may cache that a data page has no translated code until
+    // the next backing page receives a translation.
+    code_pages: Arc<AtomicU64>,
     monitors: exclusive::Shared,
     data_lines: Arc<std::sync::OnceLock<Arc<crate::rprofile::data_cache::Lines>>>,
 }
@@ -154,6 +158,7 @@ impl Default for SharedMemory {
         Self {
             state: Arc::new(Mutex::new(State::default())),
             pending: Arc::default(),
+            code_pages: Arc::default(),
             monitors: Arc::new(Mutex::new(exclusive::Monitors::default())),
             data_lines: Arc::default(),
         }
@@ -192,6 +197,15 @@ impl SharedMemory {
 struct Local {
     cores: RefCell<HashMap<usize, Weak<dyn CodeOwner>>>,
     active: Cell<Option<usize>>,
+    stores: [Cell<Option<StorePage>>; 8],
+}
+
+#[derive(Clone, Copy)]
+struct StorePage {
+    core: usize,
+    address: u64,
+    physical: u64,
+    code_pages: u64,
 }
 #[derive(Clone)]
 pub struct Memory {
@@ -484,6 +498,9 @@ impl Memory {
         bytes: usize,
         physical: Option<u64>,
     ) {
+        for store in &self.local.stores {
+            store.set(None);
+        }
         let mut s = self.state();
         let view = View {
             core,
@@ -500,6 +517,9 @@ impl Memory {
         s.views.push(view);
     }
     pub(crate) fn unmap(&self, core: usize, address: u64, bytes: usize) {
+        for store in &self.local.stores {
+            store.set(None);
+        }
         Self::remove_range(&mut self.state().views, core, address, bytes);
     }
     fn remove_range(views: &mut Vec<View>, core: usize, address: u64, bytes: usize) {
@@ -674,6 +694,7 @@ impl Memory {
                     queued |= Self::watch_aliases(views, base, added, watches);
                 }
                 if pages.len() != page_count {
+                    self.shared.code_pages.fetch_add(1, Ordering::Release);
                     let capacity = pages.len().saturating_mul(cores.len());
                     invalidations.reserve(capacity.saturating_sub(invalidations.len()));
                 }
@@ -727,6 +748,50 @@ impl Memory {
         // watched hooks. Non-RAM accesses have no translated backing here;
         // the mapped device or the processor's fault path owns their effects.
         self.record_write(core, address, bytes, false)
+    }
+    pub(crate) fn window_guest_store(
+        &self,
+        core: usize,
+        address: u64,
+        bytes: usize,
+    ) -> Result<bool, String> {
+        let page = address & !4095;
+        let offset = address - page;
+        if bytes == 0 || bytes > 4096 - offset as usize {
+            return self.guest_store(core, address, bytes);
+        }
+        let cache = &self.local.stores[(page >> 12) as usize % self.local.stores.len()];
+        let code_pages = self.shared.code_pages.load(Ordering::Acquire);
+        let cached = cache.get().filter(|view| {
+            view.core == core && view.address == page && view.code_pages == code_pages
+        });
+        let view = cached.or_else(|| {
+            let end = page.checked_add(4096)?;
+            let state = self.state();
+            let view = state.views.iter().find(|v| {
+                v.core == core && v.address <= page && end <= v.address + v.bytes as u64
+            })?;
+            let pointer = view.pointer + (page - view.address) as usize;
+            if pointer & 4095 != 0 || state.pages.contains_key(&pointer) {
+                return None;
+            }
+            let physical = Self::canonical_pointer(&state.bindings, pointer, 4096)?;
+            let view = StorePage { core, address: page, physical, code_pages };
+            cache.set(Some(view));
+            Some(view)
+        });
+        let Some(view) = view else {
+            return self.guest_store(core, address, bytes);
+        };
+        // The native code tracker separately observes completed stores to
+        // pages made executable by another processor during this access.
+        // Ordinary RAM still invalidates exclusive reservations, including a
+        // store that writes the same value.
+        self.monitors
+            .lock()
+            .map_err(|_| "exclusive monitors poisoned")?
+            .written(Some((view.physical + offset, bytes)))?;
+        Ok(false)
     }
     fn record_write(
         &self,
@@ -985,6 +1050,33 @@ mod tests {
         second.flush().unwrap();
         assert_eq!(*second_owner.invalidation_attempts.borrow(), [BACKING]);
         assert!(!second.flush_pending());
+    }
+
+    #[test]
+    fn window_store_cache_invalidates_peer_reservations_and_new_code() {
+        const BACKING: usize = 0x80000;
+        const PHYSICAL: u64 = 0x2000;
+        let shared = SharedMemory::default();
+        let reader = shared.processor();
+        let writer = shared.processor();
+        let reader_owner = Rc::new(RecordingOwner::default());
+        let writer_owner = Rc::new(RecordingOwner::default());
+        let (reader_id, _reader_owner) = register_owner(&reader, &reader_owner);
+        let (writer_id, _writer_owner) = register_owner(&writer, &writer_owner);
+        reader.declare(reader_id, 0x1000, BACKING, 4096, Some(PHYSICAL));
+        reader.map(reader_id, 0x1000, BACKING, 4096, Some(PHYSICAL));
+        writer.map(writer_id, 0x4000, BACKING, 4096, Some(PHYSICAL));
+        assert!(!writer.window_guest_store(writer_id, 0x4000, 4).unwrap());
+
+        let monitor = writer.monitors.lock().unwrap().register(64).unwrap();
+        writer.monitors.lock().unwrap().load(monitor, PHYSICAL, 4);
+        assert!(!writer.window_guest_store(writer_id, 0x4000, 4).unwrap());
+        assert_eq!(writer.monitors.lock().unwrap().reservation(monitor), None);
+
+        reader.note_code(reader_id, 0x1000, 4).unwrap();
+        assert!(writer.window_guest_store(writer_id, 0x4000, 4).unwrap());
+        reader.flush().unwrap();
+        assert_eq!(*reader_owner.invalidation_attempts.borrow(), [BACKING]);
     }
 
     #[test]

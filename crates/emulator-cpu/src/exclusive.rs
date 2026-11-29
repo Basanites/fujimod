@@ -33,6 +33,7 @@ pub struct Monitors {
     /// same overlap question every block can compare it against the last
     /// answer instead of walking every slot again.
     reservations: u64,
+    observing_writes: bool,
     cores: BTreeMap<Owner, Slot>,
 }
 #[derive(Clone)]
@@ -122,9 +123,7 @@ impl Monitors {
     }
     /// Whether a write observer is needed to invalidate a reservation.
     pub fn observes_writes(&self) -> bool {
-        self.cores
-            .values()
-            .any(|slot| slot.invalidates_on_write && slot.reservation.is_some())
+        self.observing_writes
     }
     /// Whether an owner other than `core` holds a reservation.
     pub fn active_except(&self, core: Owner) -> bool {
@@ -159,6 +158,10 @@ impl Monitors {
     }
     fn bump_reservations(&mut self) {
         self.reservations = self.reservations.wrapping_add(1);
+        self.observing_writes = self
+            .cores
+            .values()
+            .any(|slot| slot.invalidates_on_write && slot.reservation.is_some());
     }
     /// Changes whenever any owner's reservation changed.
     pub fn reservations(&self) -> u64 {
@@ -199,6 +202,9 @@ impl Monitors {
             .epoch
             .checked_add(1)
             .ok_or("exclusive write epoch exhausted")?;
+        if range.is_some() && !self.observing_writes {
+            return Ok(());
+        }
         if let Some((address, end)) = range {
             let mut cleared = false;
             for slot in self.cores.values_mut() {

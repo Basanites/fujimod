@@ -96,6 +96,9 @@ impl Monitors {
             // A restored archive is a new reservation state, so the generation
             // starts over: no cached answer can outlive the restore.
             reservations: 0,
+            observing_writes: cores
+                .values()
+                .any(|slot| slot.invalidates_on_write && slot.reservation.is_some()),
             cores,
         })
     }
