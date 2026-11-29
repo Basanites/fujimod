@@ -578,7 +578,7 @@ enum Operation {
     MapPhysical(u64, u64, usize, u32, usize),
     ReplacePhysical(u64, u64, usize, u32, usize),
     MapZeroed(u64, usize, u32),
-    MapMmio(u64, usize, usize, Vec<FastMmioRead>),
+    MapMmio(u64, usize, usize, Vec<FastMmioRead>, Option<Arc<dyn SharedMmio>>),
     Unmap(u64, usize),
     Protect(u64, usize, u32),
     InvalidateCode(Option<(u64, u64)>),
@@ -760,7 +760,7 @@ impl Operation {
             Self::MapPhysical(_, _, _, _, _) => WorkerRpcCounter::MapPhysical,
             Self::ReplacePhysical(_, _, _, _, _) => WorkerRpcCounter::ReplacePhysical,
             Self::MapZeroed(_, _, _) => WorkerRpcCounter::MapZeroed,
-            Self::MapMmio(_, _, _, _) => WorkerRpcCounter::MapMmio,
+            Self::MapMmio(..) => WorkerRpcCounter::MapMmio,
             Self::Unmap(_, _) => WorkerRpcCounter::Unmap,
             Self::Protect(_, _, _) => WorkerRpcCounter::Protect,
             Self::InvalidateCode(_) => WorkerRpcCounter::InvalidateCode,
@@ -833,11 +833,13 @@ enum Value {
 struct CallbackContext {
     loop_state: *const WorkerLoop,
     callback: usize,
+    shared_mmio: Option<Arc<dyn SharedMmio>>,
 }
 struct WorkerLoop {
     commands: RefCell<Receiver<Message>>,
     events: Sender<Event>,
     core: Cell<*const Engine>,
+    clock: Cell<Option<Clock>>,
     pause_requested: Arc<AtomicU32>,
     translation_callback: Cell<Option<usize>>,
     /// Context of the installed code-store observer, kept while it is
@@ -873,10 +875,35 @@ impl WorkerLoop {
                 Box::new(CallbackContext {
                     loop_state: self,
                     callback,
+                    shared_mmio: None,
                 })
             })
             .as_mut() as *mut CallbackContext as *mut std::ffi::c_void
     }
+    fn shared_mmio_access(
+        &self,
+        shared: &dyn SharedMmio,
+        offset: u64,
+        size: u32,
+        value: Option<u64>,
+    ) -> Option<u64> {
+        let engine = unsafe { self.core.get().as_ref()? };
+        let clock = self.clock.get()?;
+        let access = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let tick = clock.after(engine.progress().unwrap_or(0))?.now;
+            Ok::<_, String>(shared.access(tick, offset, size, value))
+        }));
+        let error = match access {
+            Ok(Ok(Some(Ok(result)))) => return Some(result),
+            Ok(Ok(None)) => return None,
+            Ok(Ok(Some(Err(error)))) | Ok(Err(error)) => error,
+            Err(_) => "worker-side MMIO panicked".into(),
+        };
+        *self.callback_error.borrow_mut() = Some(error);
+        engine.cpu().stop().ok();
+        Some(0)
+    }
+
     fn wait_callback(&self, callback: usize, call: CallbackCall) -> CallbackResult {
         let Some(engine) = (unsafe { self.core.get().as_ref() }) else {
             return CallbackResult::Error;
@@ -1008,6 +1035,12 @@ unsafe fn callback_loop(data: *mut std::ffi::c_void) -> &'static WorkerLoop {
 }
 unsafe fn mmio_read(offset: u64, size: u32, data: *mut std::ffi::c_void) -> u64 {
     let context = unsafe { callback_context(data) };
+    let worker = unsafe { callback_loop(data) };
+    if let Some(shared) = &context.shared_mmio
+        && let Some(value) = worker.shared_mmio_access(&**shared, offset, size, None)
+    {
+        return value;
+    }
     match unsafe {
         callback_loop(data).wait_callback(context.callback, CallbackCall::MmioRead { offset, size })
     } {
@@ -1017,6 +1050,12 @@ unsafe fn mmio_read(offset: u64, size: u32, data: *mut std::ffi::c_void) -> u64 
 }
 unsafe fn mmio_write(offset: u64, size: u32, value: u64, data: *mut std::ffi::c_void) {
     let context = unsafe { callback_context(data) };
+    let worker = unsafe { callback_loop(data) };
+    if let Some(shared) = &context.shared_mmio
+        && worker.shared_mmio_access(&**shared, offset, size, Some(value)).is_some()
+    {
+        return;
+    }
     unsafe {
         callback_loop(data).wait_callback(
             context.callback,
@@ -1136,6 +1175,7 @@ fn serve(
         commands: RefCell::new(commands),
         events: events.clone(),
         core: Cell::new(std::ptr::null()),
+        clock: Cell::new(None),
         pause_requested: Arc::new(AtomicU32::new(0)),
         translation_callback: Cell::new(None),
         virtual_hooks: RefCell::default(),
@@ -1320,6 +1360,7 @@ fn dispatch(context: &WorkerLoop, engine: &Engine, operation: Operation) -> Resu
         ),
         Operation::SetGuestClock(clock) => {
             cpu.set_guest_clock(clock)?;
+            context.clock.set(Some(clock));
             Value::Unit
         }
         Operation::ReadRegister(register, bytes) => {
@@ -1402,8 +1443,10 @@ fn dispatch(context: &WorkerLoop, engine: &Engine, operation: Operation) -> Resu
             cpu.map_zeroed(address, bytes, permissions)?;
             Value::Unit
         }
-        Operation::MapMmio(address, bytes, callback, fast_reads) => {
+        Operation::MapMmio(address, bytes, callback, fast_reads, shared_mmio) => {
             let data = context.callback_context(callback);
+            // The mapping owns this distinct callback context until unmap.
+            unsafe { (*data.cast::<CallbackContext>()).shared_mmio = shared_mmio };
             let callbacks = Mmio {
                 read: mmio_read,
                 write: mmio_write,
@@ -1958,6 +2001,25 @@ impl CpuWorker {
     }
 }
 
+impl CpuWorker {
+    fn map_worker_mmio(
+        &self,
+        address: u64,
+        bytes: usize,
+        callbacks: Mmio,
+        fast_reads: Vec<FastMmioRead>,
+        shared: Option<Arc<dyn SharedMmio>>,
+    ) -> Result<(), String> {
+        let id = self.next_callback()?;
+        self.callbacks.borrow_mut().insert(id, CallbackEntry::Mmio(callbacks));
+        if let Err(error) = self.unit(Operation::MapMmio(address, bytes, id, fast_reads, shared)) {
+            self.callbacks.borrow_mut().remove(&id);
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
 impl Cpu for CpuWorker {
     fn set_loop_mode(&self, mode: loops::LoopMode) -> Result<(), String> {
         self.unit(Operation::SetLoopMode(mode))
@@ -2183,15 +2245,7 @@ impl Cpu for CpuWorker {
         self.unit(Operation::MapZeroed(address, bytes, permissions))
     }
     unsafe fn map_mmio(&self, address: u64, bytes: usize, callbacks: Mmio) -> Result<(), String> {
-        let id = self.next_callback()?;
-        self.callbacks
-            .borrow_mut()
-            .insert(id, CallbackEntry::Mmio(callbacks));
-        if let Err(error) = self.unit(Operation::MapMmio(address, bytes, id, Vec::new())) {
-            self.callbacks.borrow_mut().remove(&id);
-            return Err(error);
-        }
-        Ok(())
+        self.map_worker_mmio(address, bytes, callbacks, Vec::new(), None)
     }
     unsafe fn map_mmio_fast(
         &self,
@@ -2200,15 +2254,17 @@ impl Cpu for CpuWorker {
         callbacks: Mmio,
         fast_reads: Vec<FastMmioRead>,
     ) -> Result<(), String> {
-        let id = self.next_callback()?;
-        self.callbacks
-            .borrow_mut()
-            .insert(id, CallbackEntry::Mmio(callbacks));
-        if let Err(error) = self.unit(Operation::MapMmio(address, bytes, id, fast_reads)) {
-            self.callbacks.borrow_mut().remove(&id);
-            return Err(error);
-        }
-        Ok(())
+        self.map_worker_mmio(address, bytes, callbacks, fast_reads, None)
+    }
+    unsafe fn map_mmio_shared(
+        &self,
+        address: u64,
+        bytes: usize,
+        callbacks: Mmio,
+        fast_reads: Vec<FastMmioRead>,
+        shared: Arc<dyn SharedMmio>,
+    ) -> Result<(), String> {
+        self.map_worker_mmio(address, bytes, callbacks, fast_reads, Some(shared))
     }
     fn unmap(&self, address: u64, bytes: usize) -> Result<(), String> {
         self.unit(Operation::Unmap(address, bytes))
@@ -2928,6 +2984,67 @@ mod tests {
             .flat_map(|word| word.to_le_bytes())
             .collect::<Vec<_>>();
         cpu.write_memory(address, &bytes).unwrap();
+    }
+
+    #[test]
+    fn mapped_device_runs_on_the_worker_at_its_guest_clock() {
+        struct Device {
+            board_thread: thread::ThreadId,
+            writes: std::sync::Mutex<Vec<(u64, u64)>>,
+        }
+        impl SharedMmio for Device {
+            fn access(&self, tick: u64, offset: u64, size: u32, value: Option<u64>)
+                -> Option<Result<u64, String>>
+            {
+                assert_ne!(thread::current().id(), self.board_thread);
+                assert_eq!(size, 4);
+                if offset == 8 {
+                    return None;
+                }
+                if let Some(value) = value {
+                    self.writes.lock().unwrap().push((tick, value));
+                }
+                Some(Ok(0x1234))
+            }
+        }
+        unsafe fn fallback(offset: u64, _: u32, _: *mut c_void) -> u64 {
+            if offset == 8 { 0x5678 } else { 0 }
+        }
+        unsafe fn ignore_write(_: u64, _: u32, _: u64, _: *mut c_void) {}
+
+        let cpu = spawn_window_aprofile(
+            1 << 20, SharedMemory::default(), code::CodeTracker::default(),
+        ).unwrap();
+        let device = Arc::new(Device {
+            board_thread: thread::current().id(),
+            writes: std::sync::Mutex::new(Vec::new()),
+        });
+        cpu.set_execution_policy(ExecutionPolicy::Interactive).unwrap();
+        cpu.map_zeroed(0x1000, 4096, 7).unwrap();
+        unsafe {
+            cpu.map_mmio_shared(
+                0x8000, 4096,
+                Mmio { read: fallback, write: ignore_write, data: std::ptr::null_mut() },
+                vec![], device.clone(),
+            ).unwrap();
+        }
+        for (register, value) in [(Register::X(1), 0x8000u64), (Register::X(2), 0x42)] {
+            cpu.write_register(register, &value.to_le_bytes()).unwrap();
+        }
+        // str w2,[x1]; ldr w3,[x1,#4]; ldr w4,[x1,#8]
+        write_words(&cpu, 0x1000, &[0xb900_0022, 0xb940_0423, 0xb940_0824]);
+        cpu.set_guest_clock(Clock { now: 120, phase: 0, ratio: timeline::Ratio::new(1, 1).unwrap() }).unwrap();
+        let token = cpu.start_run(Run {
+            begin: 0x1000, until: None, watchdog_us: 0, instructions: Some(3),
+        }).unwrap();
+        poll_to_completion(&cpu, token).unwrap();
+        let writes = device.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert!((120..=123).contains(&writes[0].0));
+        assert_eq!(writes[0].1, 0x42);
+        assert_eq!(read_scalar(&cpu, Register::X(3)), Some(0x1234));
+        assert_eq!(read_scalar(&cpu, Register::X(4)), Some(0x5678));
+        assert_eq!(cpu.callback_events.get(), 1);
     }
 
     #[test]

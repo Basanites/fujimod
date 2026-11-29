@@ -310,6 +310,17 @@ pub struct Mmio {
     pub write: unsafe fn(u64, u32, u64, *mut c_void),
     pub data: *mut c_void,
 }
+/// A mapped access that may be serviced directly by a CPU worker.
+pub trait SharedMmio: Send + Sync {
+    /// An unowned access returns None before applying any effects.
+    fn access(
+        &self,
+        tick: u64,
+        offset: u64,
+        size: u32,
+        value: Option<u64>,
+    ) -> Option<Result<u64, String>>;
+}
 /// A device-published register value or bounded FIFO word that can be read
 /// directly by an execution backend. Clocked values are evaluated against an
 /// approximate guest tick and may decline reads outside their valid interval.
@@ -975,6 +986,20 @@ pub trait Cpu {
         _fast_reads: Vec<FastMmioRead>,
     ) -> Result<(), String> {
         unsafe { self.map_mmio(address, bytes, callbacks) }
+    }
+    /// Map a worker-side route that can decline and use the owner callback.
+    ///
+    /// # Safety
+    /// The callback and publication requirements of `map_mmio_fast` apply.
+    unsafe fn map_mmio_shared(
+        &self,
+        _address: u64,
+        _bytes: usize,
+        _callbacks: Mmio,
+        _fast_reads: Vec<FastMmioRead>,
+        _shared: Arc<dyn SharedMmio>,
+    ) -> Result<(), String> {
+        Err("backend does not support worker-side MMIO".into())
     }
     /// # Safety
     /// The callback requirements of `map_mmio_fast` apply. A successful
