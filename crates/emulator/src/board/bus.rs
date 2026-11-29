@@ -26,7 +26,10 @@ enum Publication {
 }
 struct Window {
     mappings: Vec<Mapping>,
+    #[cfg(target_os = "emscripten")]
     device: Box<dyn Device>,
+    #[cfg(not(target_os = "emscripten"))]
+    device: super::parallel_bus::DeviceSlot,
     native_dependencies: Vec<usize>,
 }
 
@@ -539,6 +542,40 @@ impl Bus {
                 .as_ref()
                 .is_none_or(|stops| stops.borrow().devices.is_empty())
     }
+    #[cfg(not(target_os = "emscripten"))]
+    pub(super) fn worker_routes(&self, base: u64, bytes: usize) -> Vec<super::parallel_bus::Route> {
+        let end = base.saturating_add(bytes as u64);
+        self.windows.iter().enumerate().flat_map(|(id, node)| {
+            node.mappings.iter().filter(move |mapping| {
+                mapping.base < end && base < mapping.base + mapping.size
+            }).map(move |mapping| super::parallel_bus::Route {
+                mapping: mapping.clone(),
+                id,
+                target: node.device.worker.clone(),
+            })
+        }).collect()
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    pub(super) fn lend_worker_devices(&mut self) {
+        for node in self.windows.iter_mut().filter(|node| !node.mappings.is_empty()) {
+            node.device.lend();
+        }
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    pub(super) fn recover_worker_devices(&mut self) {
+        for id in 0..self.windows.len() {
+            let node = &mut self.windows[id];
+            if !node.mappings.is_empty() && node.device.recover() {
+                self.touch(id);
+                for index in 0..self.dependents[id].len() {
+                    self.touch(self.dependents[id][index]);
+                }
+            }
+        }
+    }
+
     /// Published reads that fall inside this CPU's physical MMIO mapping.
     /// Device declarations are relative to their registered windows; return
     /// offsets relative to the requested mapping for the CPU backend.
@@ -613,7 +650,10 @@ impl Bus {
         }
         self.windows.push(Window {
             mappings,
+            #[cfg(target_os = "emscripten")]
             device,
+            #[cfg(not(target_os = "emscripten"))]
+            device: super::parallel_bus::DeviceSlot::new(device),
             native_dependencies: vec![],
         });
         self.dependents.push(vec![]);

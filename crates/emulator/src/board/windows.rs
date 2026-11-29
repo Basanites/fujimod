@@ -50,6 +50,8 @@ unsafe fn mprofile_observe(
 impl Board {
     pub(super) fn run_fixed_window(&self, end: u64, room: u64) -> Result<(), String> {
         let started = Instant::now();
+        #[cfg(not(target_os = "emscripten"))]
+        let host_devices;
         {
             let mut state = self.state.borrow_mut();
             let now = state.timeline.now();
@@ -73,10 +75,28 @@ impl Board {
             epoch.fixed_end = Some(end);
             state.timeline.park(|_| false);
             state.parallel = Some(epoch);
+            #[cfg(not(target_os = "emscripten"))]
+            {
+                host_devices = state.bus.loop_window()
+                    && state.device_guard.is_none()
+                    && !state.memory.watching_writes();
+                if host_devices {
+                    self.window_services
+                        .begin(state.memory.dma_view(), state.device_workers);
+                    state.bus.lend_worker_devices();
+                }
+            }
         }
         let result = self.run_window_processors();
         let mut state = self.state.borrow_mut();
         let epoch = state.parallel.take().unwrap();
+        #[cfg(not(target_os = "emscripten"))]
+        let worker_effects = if host_devices {
+            state.bus.recover_worker_devices();
+            self.window_services.finish()
+        } else {
+            Vec::new()
+        };
         state.active_slice = None;
         state.code_run = RunCode::Unknown;
         state.settled.clear();
@@ -88,9 +108,17 @@ impl Board {
         };
         // A callback can commit a DMA request before any core faults. Keep
         // those effects even when the error ends this window early.
-        let settlement = state
-            .apply_memory(&self.cpus)
-            .and_then(|()| state.finish_window(&self.cpus, end, epoch.dma));
+        let settlement = state.apply_memory(&self.cpus).and_then(|()| {
+            #[cfg(not(target_os = "emscripten"))]
+            {
+                let effects = worker_effects.into_iter().chain(epoch.dma.into_iter().map(
+                    |(tick, address, bytes)| (tick, parallel_bus::Effect::Write(address, bytes)),
+                ));
+                state.finish_worker_window(&self.cpus, end, effects.collect())
+            }
+            #[cfg(target_os = "emscripten")]
+            state.finish_window(&self.cpus, end, epoch.dma)
+        });
         result?;
         settlement?;
         self.interactive_windows
@@ -358,6 +386,26 @@ impl State {
         Ok(())
     }
 
+    #[cfg(not(target_os = "emscripten"))]
+    fn finish_worker_window(
+        &mut self,
+        cpus: &[Rc<dyn Cpu>],
+        end: u64,
+        mut effects: Vec<(u64, parallel_bus::Effect)>,
+    ) -> Result<(), String> {
+        effects.sort_by_key(|(at, _)| *at);
+        self.refresh_deadlines()?;
+        self.refresh_processors()?;
+        for (at, effect) in effects {
+            self.advance_devices(cpus, at.min(end).max(self.timeline.now()))?;
+            self.with_host(cpus, |bus, host| effect.apply(bus, host))?;
+        }
+        self.advance_devices(cpus, end)?;
+        self.push_pins(cpus)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "emscripten")]
     fn finish_window(
         &mut self,
         cpus: &[Rc<dyn Cpu>],
@@ -394,7 +442,7 @@ mod tests {
     use fujimod_emulator_devices::{Cx, Device};
     use std::sync::{Arc, Mutex};
 
-    struct Probe(Arc<Mutex<Vec<u64>>>);
+    struct Probe(Arc<Mutex<Vec<u64>>>, std::thread::ThreadId);
     impl Device for Probe {
         fn name(&self) -> &'static str {
             "window-probe"
@@ -404,6 +452,7 @@ mod tests {
             0
         }
         fn write(&mut self, cx: &mut Cx<'_>, _: u64, _: u8, _: u64) {
+            assert_ne!(std::thread::current().id(), self.1);
             self.0.lock().unwrap().push(cx.now());
             cx.schedule(cx.now() + 20, 1);
             cx.schedule(cx.now() + 10, 2);
@@ -412,6 +461,7 @@ mod tests {
             }
         }
         fn event(&mut self, cx: &mut Cx<'_>, token: u64) {
+            assert_eq!(std::thread::current().id(), self.1);
             let mut observed = [0];
             if let Err(error) = cx.ram_read(0x5000, &mut observed) {
                 cx.fail(error);
@@ -427,8 +477,12 @@ mod tests {
         const PORT: u64 = 0x8000;
         let samples = Arc::new(Mutex::new(Vec::new()));
         let mut bus = Bus::new(bus::Mode::Strict);
-        bus.register(PORT, 4096, Box::new(Probe(samples.clone())))
-            .unwrap();
+        bus.register(
+            PORT,
+            4096,
+            Box::new(Probe(samples.clone(), std::thread::current().id())),
+        )
+        .unwrap();
         let mut board = Graph {
             processors: (0..2)
                 .map(|_| Processor {

@@ -36,6 +36,8 @@ mod harness_store_tests;
 mod host;
 mod interactive;
 mod windows;
+#[cfg(not(target_os = "emscripten"))]
+mod parallel_bus;
 pub mod keyframe;
 mod loops;
 pub mod memory;
@@ -510,6 +512,8 @@ pub struct Board {
     m4_engine_reads: Vec<fujimod_emulator_cpu::FastMmioRead>,
     mmio_callback_counts: Rc<RefCell<Vec<u64>>>,
     parallel_window_ticks: Option<u64>,
+    #[cfg(not(target_os = "emscripten"))]
+    window_services: std::sync::Arc<parallel_bus::WindowServices>,
     interactive_windows: Cell<u64>,
     interactive_host_duration_ns: Cell<u128>,
     next_core: Cell<usize>,
@@ -822,6 +826,8 @@ impl Board {
             m4_engine_reads: vec![],
             mmio_callback_counts,
             parallel_window_ticks: None,
+            #[cfg(not(target_os = "emscripten"))]
+            window_services: Default::default(),
             interactive_windows: Cell::new(0),
             interactive_host_duration_ns: Cell::new(0),
             next_core: Cell::new(0),
@@ -1460,14 +1466,25 @@ impl Board {
             published_hits: Cell::new(0),
         });
         let data = (&*binding as *const Binding).cast_mut().cast();
+        let callbacks = Mmio { read, write, data };
+        #[cfg(not(target_os = "emscripten"))]
+        let shared = self.parallel_window_ticks.and_then(|_| {
+            let routes = self.state.borrow().bus.worker_routes(physical, bytes);
+            (!routes.is_empty()).then(|| std::sync::Arc::new(parallel_bus::Port {
+                routes,
+                core,
+                base: physical,
+                services: self.window_services.clone(),
+            }))
+        });
+        #[cfg(target_os = "emscripten")]
+        let shared: Option<std::sync::Arc<dyn fujimod_emulator_cpu::SharedMmio>> = None;
         unsafe {
-            cpu.map_mmio_projected(
-                address,
-                bytes,
-                Mmio { read, write, data },
-                engine_reads,
-                project_device_read,
-            )?;
+            if let Some(shared) = shared {
+                cpu.map_mmio_shared(address, bytes, callbacks, engine_reads, shared)?;
+            } else {
+                cpu.map_mmio_projected(address, bytes, callbacks, engine_reads, project_device_read)?;
+            }
         }
         self.bindings.push(binding);
         self.mmio.push((core, address, bytes, physical));

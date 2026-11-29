@@ -25,6 +25,13 @@ enum Storage {
 pub struct Backing {
     storage: Storage,
 }
+
+// The ownership and extent are immutable. Access to bytes from a raw pointer
+// is unsafe and follows the caller's CPU/host synchronization contract.
+#[cfg(not(target_os = "emscripten"))]
+unsafe impl Send for Backing {}
+#[cfg(not(target_os = "emscripten"))]
+unsafe impl Sync for Backing {}
 impl Backing {
     /// Sparse, zero-filled backing with explicit alignment for physical maps
     /// shared by different CPU backends. Allocation failure never falls back
