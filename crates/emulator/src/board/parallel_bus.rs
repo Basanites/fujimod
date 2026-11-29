@@ -294,14 +294,19 @@ impl SharedMmio for Port {
             effects: Vec::new(),
         };
         let mut cx = Cx::new(&mut host, self.core, 0, route.id);
-        // Device deadlines are fired by the board at the barrier.
-        let result = if let Some(word) = value {
+        // Settle the accessed model at its accessor's tick. The barrier
+        // still advances board time and delivers effects to other models.
+        model.advance(&mut cx);
+        let advanced = access_outcome(&mut cx);
+        let result = if advanced.is_err() {
+            0
+        } else if let Some(word) = value {
             model.write(&mut cx, address, size as u8, word & mask);
             0
         } else {
             model.read(&mut cx, address, size as u8) & mask
         };
-        let outcome = access_outcome(&mut cx);
+        let outcome = advanced.and_then(|()| access_outcome(&mut cx));
         let posted = cx.take_posted_writes();
         drop(cx);
         host.effects.extend(posted.into_iter().map(Effect::Posted));

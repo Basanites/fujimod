@@ -111,11 +111,11 @@ impl Board {
         let mut state = self.state.borrow_mut();
         let epoch = state.parallel.take().unwrap();
         #[cfg(not(target_os = "emscripten"))]
-        let worker_effects = if host_devices {
-            state.bus.recover_worker_devices();
-            self.window_services.finish(&mut state.mprofile)
+        let (worker_effects, sources) = if host_devices {
+            let sources = state.bus.recover_worker_devices();
+            (self.window_services.finish(&mut state.mprofile), sources)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         state.active_slice = None;
         state.code_run = RunCode::Unknown;
@@ -134,7 +134,7 @@ impl Board {
                 let effects = worker_effects.into_iter().chain(epoch.dma.into_iter().map(
                     |(tick, address, bytes)| (tick, parallel_bus::Effect::Write(address, bytes)),
                 ));
-                state.finish_worker_window(&self.cpus, end, effects.collect())
+                state.finish_worker_window(&self.cpus, end, effects.collect(), sources)
             }
             #[cfg(target_os = "emscripten")]
             state.finish_window(&self.cpus, end, epoch.dma)
@@ -486,6 +486,7 @@ impl State {
         cpus: &[Rc<dyn Cpu>],
         end: u64,
         mut effects: Vec<(u64, parallel_bus::Effect)>,
+        sources: Vec<usize>,
     ) -> Result<(), String> {
         effects.retain(|(_, effect)| match *effect {
             parallel_bus::Effect::Existing(_) => false,
@@ -503,6 +504,16 @@ impl State {
             self.with_host(cpus, |bus, host| effect.apply(bus, host))?;
         }
         self.advance_devices(cpus, end)?;
+        if !sources.is_empty() {
+            self.with_host(cpus, |bus, host| {
+                for source in sources {
+                    bus.wake_dependents(host, source)?;
+                }
+                Ok(())
+            })?;
+            self.refresh_deadlines()?;
+            self.due(cpus)?;
+        }
         self.push_pins(cpus)?;
         Ok(())
     }

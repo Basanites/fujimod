@@ -564,16 +564,21 @@ impl Bus {
     }
 
     #[cfg(not(target_os = "emscripten"))]
-    pub(super) fn recover_worker_devices(&mut self) {
+    pub(super) fn recover_worker_devices(&mut self) -> Vec<usize> {
+        let mut sources = Vec::new();
         for id in 0..self.windows.len() {
             let node = &mut self.windows[id];
             if !node.mappings.is_empty() && node.device.recover() {
                 self.touch(id);
+                if !self.dependents[id].is_empty() {
+                    sources.push(id);
+                }
                 for index in 0..self.dependents[id].len() {
                     self.touch(self.dependents[id][index]);
                 }
             }
         }
+        sources
     }
 
     /// Published reads that fall inside this CPU's physical MMIO mapping.
@@ -1248,7 +1253,7 @@ impl Bus {
         }
         self.wake_dependents(host, device)
     }
-    fn wake_dependents(&mut self, host: &mut dyn Host, source: usize) -> Result<(), String> {
+    pub(super) fn wake_dependents(&mut self, host: &mut dyn Host, source: usize) -> Result<(), String> {
         if self.dependents[source].is_empty() {
             return Ok(());
         }
