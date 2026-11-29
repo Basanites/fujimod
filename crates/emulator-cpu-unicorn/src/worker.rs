@@ -3205,17 +3205,17 @@ mod tests {
         write_words(&cpu, 0x1000, &[0x9100_0400, 0x17ff_ffff]); // add x0, x0, #1; b back
         let request = Run { begin: 0x1000, until: None, watchdog_us: 0, instructions: Some(64) };
         cpu.run(request).unwrap();
-        let progress: Arc<[AtomicU64]> = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+        let progress: Arc<[RunProgress]> = Arc::new([RunProgress::new(0), RunProgress::new(0)]);
         let token = cpu.start_turn(request, RunTurn { progress: progress.clone(), core: 0, start: 0, lead: 32 }).unwrap();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let retired = loop {
-            let retired = progress[0].load(Ordering::Acquire);
+            let retired = progress[0].entries();
             if retired >= 32 || std::time::Instant::now() >= until {
                 break retired;
             }
             thread::yield_now();
         };
-        progress[1].store(u64::MAX, Ordering::Release);
+        progress[1].park();
         poll_to_completion(&cpu, token).unwrap();
         assert_eq!(retired, 32);
         assert_eq!(cpu.instruction_progress(), Some(64));

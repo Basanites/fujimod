@@ -1065,11 +1065,10 @@ impl Execution {
         } else {
             // The packed ring only holds 32-bit addresses. A manually
             // admitted block can retain its entire address and skip the ring.
-            // A disarmed native guard calls back at every bounded block, even
-            // when it was translated before the instruction credit was set.
-            let admit_native = coarse && self.turn.borrow().is_none();
+            // `room` includes the peer credit. Native block guards spend only
+            // this grant and return to the hook when it needs refreshing.
             unsafe {
-                (*self.record.as_ptr()).enabled = if admit_native { 2 } else { 0 };
+                (*self.record.as_ptr()).enabled = if coarse { 2 } else { 0 };
                 (*self.record.as_ptr()).budget = (room - n) as i64
             };
             self.synced.set(room as i64);

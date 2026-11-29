@@ -2,12 +2,9 @@
 use super::*;
 use fujimod_emulator_cpu::{
     Clock, ExecutionError, MProfileAction, MProfileBatchCallback, MProfileObservation, Model,
-    RunStatus, RunToken, RunTurn, arm::thumb,
+    RunProgress, RunStatus, RunToken, RunTurn, arm::thumb,
 };
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::Arc;
 use std::time::Instant;
 
 // Software interrupts coordinate CPUs that may briefly spin with IRQs masked.
@@ -275,7 +272,7 @@ impl Board {
                 .iter()
                 .zip(&completed)
                 .map(|(cpu, &done)| {
-                    AtomicU64::new(if !done && cpu.model() == Model::ArmV8A {
+                    RunProgress::new(if !done && cpu.model() == Model::ArmV8A {
                         0
                     } else {
                         u64::MAX
@@ -388,7 +385,7 @@ impl Board {
                 if !state.released[core] || state.waiting[core] || budget == 0 {
                     completed[core] = true;
                     if let Some(turns) = &turns {
-                        turns[core].store(u64::MAX, Ordering::Release);
+                        turns[core].park();
                     }
                     continue;
                 }

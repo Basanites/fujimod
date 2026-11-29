@@ -107,22 +107,48 @@ pub struct RunToken {
 
 /// Per-core instruction credit for overlapping runs. A parked core publishes
 /// `u64::MAX` and stops limiting its peers.
+#[repr(align(128))]
+pub struct RunProgress(AtomicU64);
+
+impl RunProgress {
+    pub fn new(entries: u64) -> Self {
+        Self(AtomicU64::new(entries))
+    }
+
+    #[inline]
+    pub fn entries(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub fn park(&self) {
+        self.0.store(u64::MAX, Ordering::Release);
+    }
+}
+
 pub struct RunTurn {
-    pub progress: Arc<[AtomicU64]>,
+    pub progress: Arc<[RunProgress]>,
     pub core: usize,
     pub start: u64,
     pub lead: u64,
 }
 
 impl RunTurn {
+    #[inline]
     pub fn publish(&self, retired: u64) {
-        self.progress[self.core].store(self.start.saturating_add(retired), Ordering::Release);
+        let ours = self.start.saturating_add(retired);
+        let entries = &self.progress[self.core].0;
+        if entries.load(Ordering::Relaxed) != ours {
+            entries.store(ours, Ordering::Release);
+        }
     }
 
+    #[inline]
     pub fn credit(&self, retired: u64) -> u64 {
         let ours = self.start.saturating_add(retired);
-        self.progress.iter().map(|peer| peer.load(Ordering::Acquire))
-            .min().unwrap_or(ours).saturating_add(self.lead).saturating_sub(ours)
+        self.progress.iter().enumerate()
+            .filter(|(core, _)| *core != self.core)
+            .map(|(_, peer)| peer.entries())
+            .min().unwrap_or(u64::MAX).saturating_add(self.lead).saturating_sub(ours)
     }
 }
 impl RunToken {
