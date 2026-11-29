@@ -1593,6 +1593,67 @@ mod interactive_tests {
     }
 
     #[test]
+    fn local_loop_charges_only_its_executed_path_at_every_budget() {
+        #[repr(C)]
+        #[derive(Default)]
+        struct CachedBlock {
+            pc: u64,
+            entries: u16,
+            bytes: u16,
+        }
+
+        fn execute(
+            budget: usize,
+            choice: u64,
+            update: u32,
+            policy: ExecutionPolicy,
+        ) -> ([u64; 4], Option<u64>, u16) {
+            let raw = crate::test_support::library().open(Model::ArmV8A, 1 << 20).unwrap();
+            let cpu = Core::with_pause(raw, Memory::default(), Some(Arc::default()), None).unwrap();
+            set(&cpu, Register::Pstate, 0x3cd);
+            cpu.map_zeroed(0x1000, 4096, 7).unwrap();
+            let words = [
+                0x7100_085fu32, // CMP W2,#2
+                0x5400_0060,    // B.EQ wide
+                0x9100_0401,    // ADD X1,X0,#1
+                0x1400_0002,    // B advance
+                0x9100_0c01,    // wide: ADD X1,X0,#3
+                update,        // advance: SUBS W0,W0,#1 or SUBS W0,W0,W3
+                0x54ff_ff4a,    // B.GE loop
+                0xd503_201f,    // NOP
+            ];
+            cpu.write_memory(0x1000, &words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>())
+                .unwrap();
+            cpu.set_execution_policy(policy).unwrap();
+            set(&cpu, Register::X(0), (0x1234_5678 << 32) | 15);
+            set(&cpu, Register::X(2), choice);
+            set(&cpu, Register::X(3), 1);
+            run(&cpu, 0x1000, budget);
+            let mut entry = CachedBlock::default();
+            let raw = &cpu.execution.cpu;
+            raw.check(unsafe {
+                (raw.api.uc_ctl)(raw.raw, crate::ffi::ctl(8, 2, 3), 0x1000_u64, &mut entry as *mut CachedBlock)
+            }).unwrap();
+            let registers = [Register::X(0), Register::X(1), Register::Pstate, Register::Pc];
+            (registers.map(|register| value(&cpu, register)), cpu.instruction_progress(), entry.entries)
+        }
+
+        for update in [0x7100_0400, 0x6b03_0000] {
+            for choice in [1, 2] {
+                for budget in (1..=24).chain([48, 79, 80]) {
+                    let (expected, exact, _) = execute(budget, choice, update, ExecutionPolicy::Exact);
+                    let (actual, counted, span) = execute(budget, choice, update, ExecutionPolicy::Interactive);
+                    assert_eq!(actual, expected, "choice {choice} with budget {budget}");
+                    assert_eq!(counted, exact, "choice {choice} with budget {budget}");
+                    if budget == 80 {
+                        assert_eq!(span, 7);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn setway_maintenance_still_traps_when_el2_enables_it() {
         struct TrapProbe<'a> {
             cpu: &'a RawCore,
