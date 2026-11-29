@@ -4,7 +4,13 @@ use fujimod_emulator_cpu::{
     Cpu, ExecutionError, Exit, Hint, LocalMProfile, MProfileAction, MProfileObservation, Run,
     arm::thumb,
 };
-use std::{cell::RefCell, sync::Mutex};
+use std::{
+    cell::RefCell,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    },
+};
 
 struct Active {
     profile: Profile,
@@ -16,15 +22,71 @@ thread_local! {
 }
 
 #[derive(Default)]
-pub(in crate::board) struct WindowProfile(Mutex<Option<Profile>>);
+pub(in crate::board) struct Inputs {
+    pending: AtomicBool,
+    /// The upper word marks which levels changed. The lower word carries
+    /// their latest values until the processor observes them.
+    levels: [AtomicU64; 8],
+    pulses: [AtomicU32; 8],
+}
+
+impl Inputs {
+    pub(in crate::board) fn publish(&self, line: u32, level: Option<bool>) -> Result<(), String> {
+        let bank = (line / 32) as usize;
+        let mask = 1u32 << (line % 32);
+        let levels = self
+            .levels
+            .get(bank)
+            .ok_or("NVIC input exceeds supported external lines")?;
+        if let Some(high) = level {
+            let high = if high { u64::from(mask) } else { 0 };
+            let _ = levels.fetch_update(Ordering::Release, Ordering::Relaxed, |current| {
+                Some((current & !u64::from(mask)) | high | (u64::from(mask) << 32))
+            });
+        } else {
+            self.pulses[bank].fetch_or(mask, Ordering::Release);
+        }
+        self.pending.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub(in crate::board) fn apply(&self, profile: &mut Profile) {
+        if !self.pending.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        for bank in 0..self.levels.len() {
+            let update = self.levels[bank].swap(0, Ordering::AcqRel);
+            let mask = (update >> 32) as u32;
+            profile.levels[bank] = (profile.levels[bank] & !mask) | (update as u32 & mask);
+            let mut pulses = self.pulses[bank].swap(0, Ordering::AcqRel);
+            while pulses != 0 {
+                let line = (bank * 32) as u32 + pulses.trailing_zeros();
+                profile.pulse(line).expect("validated interrupt line");
+                pulses &= pulses - 1;
+            }
+        }
+    }
+}
+
+pub(in crate::board) struct WindowProfile {
+    profile: Mutex<Option<Profile>>,
+    inputs: Arc<Inputs>,
+}
 
 impl WindowProfile {
+    pub(in crate::board) fn new(inputs: Arc<Inputs>) -> Self {
+        Self {
+            profile: Mutex::new(None),
+            inputs,
+        }
+    }
+
     pub(in crate::board) fn lend(&self, profile: Profile) {
-        assert!(self.0.lock().unwrap().replace(profile).is_none());
+        assert!(self.profile.lock().unwrap().replace(profile).is_none());
     }
 
     pub(in crate::board) fn recover(&self) -> Option<Profile> {
-        self.0.lock().unwrap().take()
+        self.profile.lock().unwrap().take()
     }
 }
 
@@ -53,6 +115,7 @@ impl LocalMProfile for WindowProfile {
                 }
                 let mut active = active.borrow_mut();
                 let active = active.as_mut().unwrap();
+                self.inputs.apply(&mut active.profile);
                 let pc = u64::from(match observation {
                     MProfileObservation::Instruction { pc, .. }
                     | MProfileObservation::Recheck { pc } => pc,
@@ -135,4 +198,41 @@ pub(in crate::board) fn access(
                 .and_then(|size| active.profile.access(cpu, address, size, value, tick)),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::mprofile::{Config, MemoryView};
+
+    #[test]
+    fn irq_mailbox_latches_pulses_and_preserves_unrelated_levels() {
+        let mut profile = Profile::new(
+            Config {
+                clock_hz: 100_000_000,
+                board_ticks_per_second: 1_000_000_000,
+                vector_base: 0,
+            },
+            Default::default(),
+            vec![MemoryView {
+                address: 0,
+                physical: 0,
+                size: 4096,
+            }],
+        )
+        .unwrap();
+        profile.needs_reset = false;
+        profile.level(62, true).unwrap();
+        profile.level(64, true).unwrap();
+        let inputs = Inputs::default();
+        std::thread::scope(|scope| {
+            scope.spawn(|| inputs.publish(62, Some(false)).unwrap());
+            scope.spawn(|| inputs.publish(63, Some(true)).unwrap());
+            scope.spawn(|| inputs.publish(68, None).unwrap());
+        });
+        inputs.apply(&mut profile);
+        assert_eq!(profile.levels[1], 1 << 31);
+        assert_eq!(profile.levels[2], 1);
+        assert_eq!(profile.nvic.pending[2] & (1 << 4), 1 << 4);
+    }
 }

@@ -2,6 +2,7 @@
 //! to advance deadlines, publish outputs and inspect or checkpoint state.
 use super::interrupts::shared::SharedGic;
 use super::memory::DmaView;
+use super::mprofile::{Profile, window::Inputs};
 use fujimod_emulator_cpu::{
     Cpu, SharedMmio,
     timeline::{Event, Target},
@@ -80,13 +81,21 @@ struct Window {
     earliest: Vec<AtomicU64>,
     dma_pending: Vec<AtomicBool>,
     gic: Option<SharedGic>,
+    mprofile: Vec<Option<Arc<Inputs>>>,
 }
 impl WindowServices {
     pub(super) fn install_gic(&self, gic: SharedGic) {
         assert!(self.gic.set(gic).is_ok());
     }
 
-    pub(super) fn begin(&self, dma: DmaView, workers: usize, devices: usize, events: Vec<Event>) {
+    pub(super) fn begin(
+        &self,
+        dma: DmaView,
+        workers: usize,
+        devices: usize,
+        events: Vec<Event>,
+        processors: &[Option<Profile>],
+    ) {
         let mut window = self.current.write().unwrap();
         assert!(window.is_none());
         let next = Window {
@@ -96,6 +105,10 @@ impl WindowServices {
             earliest: (0..devices).map(|_| AtomicU64::new(u64::MAX)).collect(),
             dma_pending: (0..devices).map(|_| AtomicBool::new(false)).collect(),
             gic: self.gic.get().cloned(),
+            mprofile: processors
+                .iter()
+                .map(|profile| profile.as_ref().map(|_| Arc::default()))
+                .collect(),
         };
         for event in events {
             if let Target::DeviceEvent(device) = event.target {
@@ -109,12 +122,26 @@ impl WindowServices {
         *window = Some(next);
     }
 
-    pub(super) fn finish(&self) -> Vec<(u64, Effect)> {
+    pub(super) fn inputs(&self, core: usize) -> Option<Arc<Inputs>> {
         self.current
-            .write()
+            .read()
             .unwrap()
-            .take()
-            .map_or_else(Vec::new, |window| window.pending.into_inner().unwrap())
+            .as_ref()?
+            .mprofile
+            .get(core)?
+            .clone()
+    }
+
+    pub(super) fn finish(&self, processors: &mut [Option<Profile>]) -> Vec<(u64, Effect)> {
+        let Some(window) = self.current.write().unwrap().take() else {
+            return Vec::new();
+        };
+        for (inputs, profile) in window.mprofile.into_iter().zip(processors) {
+            if let (Some(inputs), Some(profile)) = (inputs, profile) {
+                inputs.apply(profile);
+            }
+        }
+        window.pending.into_inner().unwrap()
     }
 }
 
@@ -129,12 +156,23 @@ impl Window {
         {
             self.dma_pending[device].store(true, Ordering::Release);
         }
-        let mut gic = self
-            .gic
-            .clone()
-            .filter(|_| !self.dma_pending[device].load(Ordering::Acquire));
+        let deliver = !self.dma_pending[device].load(Ordering::Acquire);
+        let mut gic = self.gic.clone().filter(|_| deliver);
         let mut pending = self.pending.lock().unwrap();
         for effect in effects {
+            if deliver {
+                let input = match effect {
+                    Effect::CoreLevel(core, line, high) => Some((core, line, Some(high))),
+                    Effect::CorePulse(core, line) => Some((core, line, None)),
+                    _ => None,
+                };
+                if let Some((core, line, level)) = input
+                    && let Some(Some(inputs)) = self.mprofile.get(core)
+                {
+                    inputs.publish(line, level)?;
+                    continue;
+                }
+            }
             if let Some(gic) = gic.as_mut() {
                 match effect {
                     Effect::SpiLevel(line, high) => {

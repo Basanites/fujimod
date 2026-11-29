@@ -62,8 +62,6 @@ impl Board {
         let started = Instant::now();
         #[cfg(not(target_os = "emscripten"))]
         let host_devices;
-        #[cfg(target_os = "emscripten")]
-        let host_devices = false;
         {
             let mut state = self.state.borrow_mut();
             let now = state.timeline.now();
@@ -98,13 +96,14 @@ impl Board {
                         state.device_workers,
                         state.bus.len(),
                         state.timeline.device_events_through(end),
+                        &state.mprofile,
                     );
                     state.bus.lend_worker_devices();
                 }
             }
         }
         let result = loop {
-            match self.run_window_processors(host_devices) {
+            match self.run_window_processors() {
                 Ok(true) if !self.host_pause.get() => continue,
                 result => break result,
             }
@@ -114,7 +113,7 @@ impl Board {
         #[cfg(not(target_os = "emscripten"))]
         let worker_effects = if host_devices {
             state.bus.recover_worker_devices();
-            self.window_services.finish()
+            self.window_services.finish(&mut state.mprofile)
         } else {
             Vec::new()
         };
@@ -195,7 +194,7 @@ impl Board {
         }
     }
 
-    fn run_window_processors(&self, _host_devices: bool) -> Result<bool, String> {
+    fn run_window_processors(&self) -> Result<bool, String> {
         let contexts: Vec<_> = self
             .cpus
             .iter()
@@ -206,7 +205,10 @@ impl Board {
                     cpu: &**cpu,
                     core,
                     #[cfg(not(target_os = "emscripten"))]
-                    local: _host_devices.then(Arc::default),
+                    local: self
+                        .window_services
+                        .inputs(core)
+                        .map(|inputs| Arc::new(mprofile::window::WindowProfile::new(inputs))),
                 })
             })
             .collect();
