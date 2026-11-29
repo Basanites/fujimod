@@ -2176,7 +2176,7 @@ impl Cpu for Core {
 
     fn run(&self, request: Run) -> Result<Exit, ExecutionError> {
         if self.model == Model::CortexM4 {
-            return self.run_thumb(request, None);
+            return self.run_thumb(request, None, None);
         }
         if self.run_limit.get().is_some() {
             return Err("nested Dynarmic execution is unsupported".into());
@@ -2403,7 +2403,20 @@ impl Cpu for Core {
             return Err("M-profile batch requires a Cortex-M4".into());
         }
         self.thumb_batches.set(self.thumb_batches.get() + 1);
-        self.run_thumb(request, Some(observe))
+        self.run_thumb(request, Some(observe), None)
+    }
+
+    fn run_mprofile_batch_with_exits(
+        &self,
+        request: Run,
+        observe: &mut MProfileObserver<'_>,
+        exit: &mut MProfileExitObserver<'_>,
+    ) -> Result<Exit, ExecutionError> {
+        if self.model != Model::CortexM4 {
+            return Err("M-profile batch requires a Cortex-M4".into());
+        }
+        self.thumb_batches.set(self.thumb_batches.get() + 1);
+        self.run_thumb(request, Some(observe), Some(exit))
     }
 
     fn set_loop_window(&self, stable: bool) -> Result<(), String> {

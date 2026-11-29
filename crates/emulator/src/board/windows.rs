@@ -704,13 +704,19 @@ mod tests {
         board
             .write_physical(0, &[0x00, 0x20, 0, 0, 0x01, 0x01, 0, 0])
             .unwrap();
+        board
+            .write_physical(11 * 4, &0x201u32.to_le_bytes())
+            .unwrap();
+        board
+            .write_physical(0x200, &0x4770u16.to_le_bytes())
+            .unwrap(); // bx lr
         let code: Vec<u8> = [
             0x2101u16, // movs r1, #1
             0x4802,    // ldr r0, [pc, #8]
             0x6001,    // str r1, [r0]
             0x6802,    // ldr r2, [r0]
+            0xdf00,    // svc #0
             0xbf30,    // wfi
-            0xbf00,    // nop
             0xe100, 0xe000, // NVIC_ISER0
         ]
         .into_iter()
@@ -725,7 +731,7 @@ mod tests {
             board.read_register(0, Register::Arm32(Arm::R(2))).unwrap(),
             1
         );
-        assert_eq!(board.instruction_counts(), [5]);
+        assert_eq!(board.instruction_counts(), [7]);
         assert_eq!(*board.mmio_callback_counts.borrow(), [0]);
         assert!(board.state.borrow().waiting[0]);
     }

@@ -529,6 +529,9 @@ pub enum MProfileAction {
 pub type MProfileObserver<'a> =
     dyn FnMut(MProfileObservation) -> Result<MProfileAction, ExecutionError> + 'a;
 
+/// An exception exit that the local controller may settle within the run.
+pub type MProfileExitObserver<'a> = dyn FnMut(Exit) -> Result<Option<Exit>, ExecutionError> + 'a;
+
 /// An architectural controller executing with its CPU's thread-local handle.
 pub trait LocalMProfile: Send + Sync {
     fn run(&self, cpu: &dyn Cpu, request: Run, paused: &dyn Fn() -> bool) -> Result<Exit, ExecutionError>;
@@ -1087,6 +1090,14 @@ pub trait Cpu {
         _observe: &mut MProfileObserver<'_>,
     ) -> Result<Exit, ExecutionError> {
         Err("backend does not support M-profile batches".into())
+    }
+    fn run_mprofile_batch_with_exits(
+        &self,
+        _request: Run,
+        _observe: &mut MProfileObserver<'_>,
+        _exit: &mut MProfileExitObserver<'_>,
+    ) -> Result<Exit, ExecutionError> {
+        Err("backend does not support M-profile exception handling during a batch".into())
     }
     /// Start a run without waiting for its next callback or completion.
     fn start_run(&self, _request: Run) -> Result<RunToken, ExecutionError> {

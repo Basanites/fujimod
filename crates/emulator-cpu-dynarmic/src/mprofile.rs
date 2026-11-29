@@ -13,6 +13,16 @@ const CP10_CP11: u32 = 0x00f0_0000;
 const CODE_PAGE_BYTES: usize = 4096;
 const CODE_WORD_BYTES: usize = 4;
 
+fn handle_exit(
+    exit: Exit,
+    observer: &mut Option<&mut MProfileExitObserver<'_>>,
+) -> Result<Option<Exit>, ExecutionError> {
+    match observer {
+        Some(observe) => observe(exit),
+        None => Ok(Some(exit)),
+    }
+}
+
 pub(super) struct CodePage {
     backing: *const [u8; CODE_PAGE_BYTES],
     bytes: Box<[u8; CODE_PAGE_BYTES]>,
@@ -390,6 +400,7 @@ impl Core {
         &self,
         request: Run,
         mut observe: Option<&mut MProfileObserver<'_>>,
+        mut observe_exit: Option<&mut MProfileExitObserver<'_>>,
     ) -> Result<Exit, ExecutionError> {
         if self.run_limit.get().is_some() {
             return Err("nested Dynarmic execution is unsupported".into());
@@ -449,7 +460,11 @@ impl Core {
                 break;
             }
             if let Some(exit) = self.thumb_exit() {
-                return Ok(exit);
+                if let Some(exit) = handle_exit(exit, &mut observe_exit)? {
+                    return Ok(exit);
+                }
+                recheck = true;
+                continue;
             }
             self.shared.flush_changed_code(false);
             if !single_entry {
@@ -466,7 +481,11 @@ impl Core {
                 }
                 self.last_progress.set(self.last_progress.get() + executed);
                 if let Some(exit) = self.thumb_exit() {
-                    return Ok(exit);
+                    if let Some(exit) = handle_exit(exit, &mut observe_exit)? {
+                        return Ok(exit);
+                    }
+                    recheck = true;
+                    continue;
                 }
                 if !replay
                     && !matches!(
@@ -520,7 +539,11 @@ impl Core {
                 && matches!(second & 0x0f00, 0x0a00 | 0x0b00)
                 && !self.thumb_vfp_accessible()
             {
-                return Ok(Self::thumb_fault(thumb::NOCP, pc));
+                if let Some(exit) = handle_exit(Self::thumb_fault(thumb::NOCP, pc), &mut observe_exit)? {
+                    return Ok(exit);
+                }
+                recheck = true;
+                continue;
             }
             let masks = self.mprofile.get().interrupt_masks();
             if self.thumb_special(first, second, cpsr)? {
@@ -542,7 +565,11 @@ impl Core {
             }
             self.last_progress.set(self.last_progress.get() + executed);
             if let Some(exit) = self.thumb_exit() {
-                return Ok(exit);
+                if let Some(exit) = handle_exit(exit, &mut observe_exit)? {
+                    return Ok(exit);
+                }
+                recheck = true;
+                continue;
             }
             if status != ffi::DynarmicExitReason::Timeout {
                 return Self::finish_run(status);

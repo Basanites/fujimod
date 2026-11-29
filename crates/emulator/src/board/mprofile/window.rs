@@ -2,6 +2,7 @@
 use super::{Entry, Profile, window_hint};
 use fujimod_emulator_cpu::{
     Cpu, ExecutionError, Exit, Hint, LocalMProfile, MProfileAction, MProfileObservation, Run,
+    arm::thumb,
 };
 use std::{cell::RefCell, sync::Mutex};
 
@@ -46,7 +47,7 @@ impl LocalMProfile for WindowProfile {
                     }))
                     .is_none()
             );
-            let result = cpu.run_mprofile_batch(request, &mut |observation| {
+            let mut observe = |observation| {
                 if paused() {
                     return Ok(MProfileAction::Stop);
                 }
@@ -57,7 +58,13 @@ impl LocalMProfile for WindowProfile {
                     | MProfileObservation::Recheck { pc } => pc,
                 });
                 if active.profile.take_pending(cpu, pc, false)? {
-                    return Ok(MProfileAction::Stop);
+                    return Ok(
+                        if matches!(observation, MProfileObservation::Recheck { .. }) {
+                            MProfileAction::Execute
+                        } else {
+                            MProfileAction::Stop
+                        },
+                    );
                 }
                 let MProfileObservation::Instruction { first, .. } = observation else {
                     return Ok(MProfileAction::Execute);
@@ -75,7 +82,27 @@ impl LocalMProfile for WindowProfile {
                         Ok(MProfileAction::Emulated)
                     }
                 }
-            });
+            };
+            let mut observe_exit = |exit| {
+                let mut active = active.borrow_mut();
+                let profile = &mut active.as_mut().unwrap().profile;
+                match exit {
+                    Exit::MProfileExceptionReturn(target) => {
+                        profile.exception_return(cpu, target)?
+                    }
+                    Exit::Trap(trap) if matches!(trap.syndrome, thumb::INVSTATE | thumb::NOCP) => {
+                        profile.usage_fault(
+                            cpu,
+                            trap.syndrome as u32,
+                            trap.virtual_address as u32,
+                        )?;
+                    }
+                    other => return Ok(Some(other)),
+                }
+                Ok(None)
+            };
+            let result =
+                cpu.run_mprofile_batch_with_exits(request, &mut observe, &mut observe_exit);
             let Active { profile, hint } = active.take().unwrap();
             self.lend(profile);
             result.map(|exit| match (exit, hint) {
