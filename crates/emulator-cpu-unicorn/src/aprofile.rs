@@ -50,6 +50,7 @@ struct Execution {
     turn: RefCell<Option<RunTurn>>,
     clock: Cell<Option<Clock>>,
     fast_counters: Cell<Option<FastCounters>>,
+    interrupt_registers: RefCell<Option<Arc<dyn InterruptRegisterPort>>>,
     loop_mode: Cell<loops::LoopMode>,
     loop_window: Cell<bool>,
     prove_loops: Cell<bool>,
@@ -181,6 +182,7 @@ impl Core {
             turn: RefCell::new(None),
             clock: Cell::new(None),
             fast_counters: Cell::new(None),
+            interrupt_registers: RefCell::new(None),
             // AArch64 loop proofs are off until an owner asks for them: on
             // xt5-431 to REC their candidate observation cost 8% of the run
             // (39.5 s against 36.5 s for two guest seconds) and fast-forwarded
@@ -1105,7 +1107,10 @@ impl Execution {
                 self.cpu.write_register(Register::Pc, &address.wrapping_add(4).to_le_bytes())?;
                 self.exit.set(Some(Exit::Hint(hint)));
                 self.cpu.stop()?;
-            } else if self.framework(word) && !self.read_fast_counter(word)? {
+            } else if self.framework(word)
+                && !self.read_fast_counter(word)?
+                && !self.access_interrupt_register(address, word)?
+            {
                 self.count.set(self.count.get() - 1);
                 self.exit.set(Some(Exit::BeforeInstruction(word)));
                 self.cpu.stop()?;
@@ -1117,7 +1122,7 @@ impl Execution {
             self.coherent_instruction(address)?;
         }
         if traced
-            && matches!(self.exit.get(), None | Some(Exit::Hint(_)))
+            && !matches!(self.exit.get(), Some(Exit::BeforeInstruction(_)))
             && let Some(trace) = self.trace.borrow_mut().as_mut()
         {
             trace.push(address);
@@ -1125,6 +1130,42 @@ impl Execution {
         self.at_instruction.set(false);
         self.reset();
         Ok(())
+    }
+
+    fn access_interrupt_register(&self, address: u64, word: u32) -> Result<bool, String> {
+        if word & 0xffd0_0000 != 0xd510_0000 || self.policy.get() != ExecutionPolicy::Interactive {
+            return Ok(false);
+        }
+        let port = self.interrupt_registers.borrow();
+        let Some(port) = port.as_ref() else { return Ok(false) };
+        let register = ((word >> 5) & 0xffff) as u16;
+        // The owner establishes the block grants before software interrupt
+        // delivery. Keep SGI generation at that scheduling boundary.
+        if !arm64::interrupt_controller_register(register) || matches!(register, 0xc65d..=0xc65f) {
+            return Ok(false);
+        }
+        let pstate = self.scalar(Register::Pstate)?;
+        arm64::validate_framework_register_access(register, pstate)?;
+        let source = (word & 31) as u8;
+        let read = word & (1 << 21) != 0;
+        let value = if read {
+            None
+        } else if source == 31 {
+            Some(0)
+        } else {
+            Some(self.scalar(Register::X(source))?)
+        };
+        let scr = Register::Arm64System(arm::SystemRegister::from_encoding(0xf088));
+        let result = port.access(register, value, pstate & 12 == 12, self.scalar(scr)? & 1 != 0)?;
+        if read && source != 31 {
+            self.cpu.write_register(Register::X(source), &result.to_le_bytes())?;
+        }
+        // Commit PC before a pause can replay this instruction. Reads and
+        // writes can both have side effects in the interrupt controller.
+        self.cpu.write_register(Register::Pc, &address.wrapping_add(4).to_le_bytes())?;
+        self.exit.set(Some(Exit::Stopped));
+        self.cpu.stop()?;
+        Ok(true)
     }
     fn read_fast_counter(&self, word: u32) -> Result<bool, String> {
         let (Some(counters), Some(clock)) = (self.fast_counters.get(), self.clock.get()) else {

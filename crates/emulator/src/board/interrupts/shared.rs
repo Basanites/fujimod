@@ -1,4 +1,4 @@
-use fujimod_emulator_cpu::InterruptPins;
+use fujimod_emulator_cpu::{InterruptPins, InterruptRegisterPort};
 use fujimod_emulator_devices::gic::{InterruptController, ProcessorSecurity};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -23,6 +23,11 @@ impl SharedGic {
         }
     }
 
+    pub(in crate::board) fn register_port(&self, core: usize) -> Option<Arc<dyn InterruptRegisterPort>> {
+        self.pins.get(core)?;
+        Some(Arc::new(RegisterPort { gic: self.clone(), core }))
+    }
+
     fn update<T>(
         &self,
         f: impl FnOnce(&mut dyn InterruptController) -> Result<T, String>,
@@ -36,6 +41,28 @@ impl SharedGic {
             }
         }
         Ok(result)
+    }
+}
+
+struct RegisterPort {
+    gic: SharedGic,
+    core: usize,
+}
+
+impl InterruptRegisterPort for RegisterPort {
+    fn access(
+        &self,
+        register: u16,
+        value: Option<u64>,
+        el3: bool,
+        non_secure: bool,
+    ) -> Result<u64, String> {
+        self.gic.update(|model| {
+            if model.tracks_processor_security() {
+                model.set_processor_security(self.core, ProcessorSecurity { el3, non_secure })?;
+            }
+            model.system(self.core, register, value)
+        })
     }
 }
 

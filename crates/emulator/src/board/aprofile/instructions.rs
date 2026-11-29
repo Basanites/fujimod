@@ -63,15 +63,7 @@ impl State {
             let r = arm::SystemRegister::from_encoding(encoding);
             let framework = fujimod_emulator_cpu::arm64::framework_instruction(word);
             if framework {
-                if matches!(encoding, 0xf665 | 0xf667) && pstate & 12 != 12 {
-                    return Err("ICC_SRE_EL3 and ICC_IGRPEN1_EL3 require EL3".into());
-                }
-                if encoding == 0xe64d && pstate & 12 < 8 {
-                    return Err("ICC_SRE_EL2 requires EL2 or EL3".into());
-                }
-                if pstate & 12 == 0 {
-                    return Err("AArch64 EL0 framework register access is unsupported".into());
-                }
+                arm64::validate_framework_register_access(encoding, pstate)?;
                 let read = word & (1 << 21) != 0;
                 let rt = (word & 31) as u64;
                 let syndrome = (0x18 << 26)

@@ -114,6 +114,13 @@ impl Cpu for Core {
         self.execution.fast_counters.set(counters);
         Ok(())
     }
+    fn set_interrupt_register_port(&self, port: Arc<dyn InterruptRegisterPort>) -> Result<(), String> {
+        if self.execution.pending_interrupts.is_none() || self.execution.active.get() {
+            return Err("interrupt-register port requires a stopped A-profile window worker".into());
+        }
+        self.execution.interrupt_registers.replace(Some(port));
+        Ok(())
+    }
     fn exception_entries(&self) -> Option<armv7a::Entries> {
         self.execution.a32.then(|| self.execution.entries.get())
     }

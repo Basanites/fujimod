@@ -737,6 +737,11 @@ impl Graph {
         }
         #[cfg(not(target_os = "emscripten"))]
         if let Some(gic) = shared_gic {
+            for (core, cpu) in board.cpus.iter().enumerate() {
+                if cpu.model() == Model::ArmV8A && let Some(port) = gic.register_port(core) {
+                    cpu.set_interrupt_register_port(port)?;
+                }
+            }
             board.window_services.install_gic(gic);
         }
         board.translation_cache_size_bytes = translation_cache_size_bytes;

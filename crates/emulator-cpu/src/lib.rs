@@ -353,6 +353,17 @@ pub trait SharedMmio: Send + Sync {
         self.access(tick, offset, size, value)
     }
 }
+
+/// Interrupt-controller system registers accessed directly by their CPU worker.
+pub trait InterruptRegisterPort: Send + Sync {
+    fn access(
+        &self,
+        register: u16,
+        value: Option<u64>,
+        el3: bool,
+        non_secure: bool,
+    ) -> Result<u64, String>;
+}
 /// A device-published register value or bounded FIFO word that can be read
 /// directly by an execution backend. Clocked values are evaluated against an
 /// approximate guest tick and may decline reads outside their valid interval.
@@ -918,6 +929,9 @@ pub trait Cpu {
 
     fn set_fast_counters(&self, _counters: Option<FastCounters>) -> Result<(), String> {
         Ok(())
+    }
+    fn set_interrupt_register_port(&self, _port: Arc<dyn InterruptRegisterPort>) -> Result<(), String> {
+        Err("CPU worker does not support interrupt-controller registers".into())
     }
     fn read_register(&self, register: Register, out: &mut [u8]) -> Result<usize, String>;
     fn write_register(&self, register: Register, bytes: &[u8]) -> Result<(), String>;

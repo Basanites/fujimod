@@ -4000,15 +4000,7 @@ impl State {
         let write = if read { None } else { Some(value.unwrap_or(0)) };
         let window_tick = self.window_tick(core)?;
         let tick = window_tick.unwrap_or(self.timeline.now());
-        let value = if r == 0xc230
-            || r == 0xe64d
-            || r == 0xf665
-            || r == 0xf667
-            || (r >> 14 == 3
-                && (r >> 11) & 7 == 0
-                && (r >> 7) & 15 == 12
-                && (8..=15).contains(&((r >> 3) & 15)))
-        {
+        let value = if fujimod_emulator_cpu::arm64::interrupt_controller_register(r) {
             self.deliver_processor_security(cpu, core)?;
             Some(
                 self.interrupts
