@@ -11,6 +11,7 @@ use fujimod_emulator_devices::{
     Cx, Device, Host, PostedWrite, Record, gic::InterruptController, graph::Mapping,
     graphics::scanout::Frame,
 };
+use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex, OnceLock, RwLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -77,11 +78,92 @@ pub(super) struct WindowServices {
 struct Window {
     dma: DmaView,
     workers: usize,
-    pending: Mutex<Vec<(u64, Effect)>>,
+    pending: Mutex<Pending>,
     earliest: Vec<AtomicU64>,
     dma_pending: Vec<AtomicBool>,
     gic: Option<SharedGic>,
     mprofile: Vec<Option<Arc<Inputs>>>,
+}
+
+const DMA_PAGE_BYTES: u64 = 4096;
+
+#[derive(Default)]
+struct Pending {
+    // Accesses may consume scheduled events while the window is active.
+    // Keep their slots so the write index remains valid until the barrier.
+    effects: Vec<Option<(u64, Effect)>>,
+    writes: HashMap<u64, Vec<usize>>,
+}
+
+impl Pending {
+    fn push(&mut self, tick: u64, effect: Effect) {
+        if let Effect::Write(address, bytes) = &effect
+            && !bytes.is_empty()
+        {
+            let last = address.saturating_add(bytes.len() as u64 - 1);
+            for page in *address / DMA_PAGE_BYTES..=last / DMA_PAGE_BYTES {
+                let writes = self.writes.entry(page).or_default();
+                let at = writes.partition_point(|&index| self.effects[index].as_ref().unwrap().0 <= tick);
+                writes.insert(at, self.effects.len());
+            }
+        }
+        self.effects.push(Some((tick, effect)));
+    }
+
+    fn overlay(&self, tick: u64, address: u64, end: u64, out: &mut [u8]) {
+        if self.writes.is_empty() || address == end {
+            return;
+        }
+        for page in address / DMA_PAGE_BYTES..=(end - 1) / DMA_PAGE_BYTES {
+            let Some(writes) = self.writes.get(&page) else { continue };
+            let page_address = page * DMA_PAGE_BYTES;
+            let start = address.max(page_address);
+            let stop = end.min(page_address.saturating_add(DMA_PAGE_BYTES));
+            let page_bytes = &mut out[(start - address) as usize..(stop - address) as usize];
+            for &index in writes {
+                let Some((at, Effect::Write(target, bytes))) = &self.effects[index] else {
+                    unreachable!("DMA index refers to a non-write effect");
+                };
+                if *at > tick {
+                    break;
+                }
+                overlay_write(start, stop, page_bytes, *target, bytes);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dma_reads_overlay_only_due_writes_in_guest_time_order() {
+        let mut pending = Pending::default();
+        let boundary = DMA_PAGE_BYTES;
+        pending.push(30, Effect::Write(boundary, vec![3, 4]));
+        pending.push(10, Effect::Log("not a DMA write".into()));
+        pending.push(20, Effect::Write(boundary - 1, vec![1, 2, 9]));
+        pending.push(20, Effect::Write(boundary - 1, vec![5]));
+        pending.effects[1].take();
+
+        let mut bytes = [0; 5];
+        pending.overlay(20, boundary - 2, boundary + 3, &mut bytes);
+        assert_eq!(bytes, [0, 5, 2, 9, 0]);
+        pending.overlay(30, boundary - 2, boundary + 3, &mut bytes);
+        assert_eq!(bytes, [0, 5, 3, 4, 0]);
+    }
+}
+
+fn overlay_write(address: u64, end: u64, out: &mut [u8], target: u64, bytes: &[u8]) {
+    let start = address.max(target);
+    let stop = end.min(target.saturating_add(bytes.len() as u64));
+    if start < stop {
+        let offset = (start - address) as usize;
+        let source = (start - target) as usize;
+        let count = (stop - start) as usize;
+        out[offset..offset + count].copy_from_slice(&bytes[source..source + count]);
+    }
 }
 impl WindowServices {
     pub(super) fn install_gic(&self, gic: SharedGic) {
@@ -101,7 +183,7 @@ impl WindowServices {
         let next = Window {
             dma,
             workers,
-            pending: Mutex::new(Vec::new()),
+            pending: Mutex::new(Pending::default()),
             earliest: (0..devices).map(|_| AtomicU64::new(u64::MAX)).collect(),
             dma_pending: (0..devices).map(|_| AtomicBool::new(false)).collect(),
             gic: self.gic.get().cloned(),
@@ -116,7 +198,7 @@ impl WindowServices {
                 next.pending
                     .lock()
                     .unwrap()
-                    .push((event.at, Effect::Existing(event)));
+                    .push(event.at, Effect::Existing(event));
             }
         }
         *window = Some(next);
@@ -141,7 +223,7 @@ impl WindowServices {
                 inputs.apply(profile);
             }
         }
-        window.pending.into_inner().unwrap()
+        window.pending.into_inner().unwrap().effects.into_iter().flatten().collect()
     }
 }
 
@@ -189,7 +271,7 @@ impl Window {
             if let Some((device, at, _)) = effect.scheduled() {
                 self.earliest[device].fetch_min(at, Ordering::Release);
             }
-            pending.push((tick, effect));
+            pending.push(tick, effect);
         }
         Ok(())
     }
@@ -202,18 +284,18 @@ impl Window {
             return None;
         }
         let mut pending = self.pending.lock().unwrap();
-        let next = pending
-            .iter()
+        let next = pending.effects.iter()
             .enumerate()
-            .filter_map(|(index, (_, effect))| {
+            .filter_map(|(index, effect)| {
+                let (_, effect) = effect.as_ref()?;
                 let (target, at, token) = effect.scheduled()?;
                 (target == device).then_some((at, index, token))
             })
             .min();
         earliest.store(next.map_or(u64::MAX, |(at, _, _)| at), Ordering::Release);
         let (at, index, token) = next.filter(|(at, _, _)| *at <= tick)?;
-        if let Effect::Existing(event) = pending.remove(index).1 {
-            pending.push((at, Effect::Consumed(event.sequence)));
+        if let Some((_, Effect::Existing(event))) = pending.effects[index].take() {
+            pending.push(at, Effect::Consumed(event.sequence));
         }
         Some((at, token))
     }
@@ -458,22 +540,10 @@ impl Host for AccessHost<'_> {
         let end = address
             .checked_add(out.len() as u64)
             .ok_or("DMA read overflow")?;
-        let pending = self.window.pending.lock().unwrap();
-        for effect in pending
-            .iter()
-            .filter(|(at, _)| *at <= self.tick)
-            .map(|(_, e)| e)
-            .chain(self.effects.iter())
-        {
+        self.window.pending.lock().unwrap().overlay(self.tick, address, end, out);
+        for effect in &self.effects {
             if let Effect::Write(target, bytes) = effect {
-                let start = address.max(*target);
-                let stop = end.min(target.saturating_add(bytes.len() as u64));
-                if start < stop {
-                    let offset = (start - address) as usize;
-                    let source = (start - target) as usize;
-                    let count = (stop - start) as usize;
-                    out[offset..offset + count].copy_from_slice(&bytes[source..source + count]);
-                }
+                overlay_write(address, end, out, *target, bytes);
             }
         }
         Ok(())
