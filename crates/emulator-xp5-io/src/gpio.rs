@@ -325,7 +325,7 @@ impl Device for Gpio {
         };
         let mut words = Vec::new();
         let mut push_reader =
-            |reg_offset: u64, read_pins: fn(&Pins, usize, usize) -> u32, port: usize, reg: usize| {
+            |reg_offset: u64, read_pins: fn(&fujimod_emulator_devices::xp5::pins::PinRegisters, usize, usize) -> u32, port: usize, reg: usize| {
                 let Some(address) = self.base.checked_add(reg_offset) else {
                     return;
                 };
@@ -343,8 +343,7 @@ impl Device for Gpio {
                         if now >= next_rise_due.load(Ordering::Acquire) {
                             return None;
                         }
-                        let pins = pins.lock().ok()?;
-                        Some(read_pins(&pins, port, reg))
+                        Some(pins.read_registers(|view| read_pins(view, port, reg)))
                     }),
                 ));
             };
@@ -352,7 +351,7 @@ impl Device for Gpio {
             for r in 0..=8 {
                 push_reader(
                     r as u64 * 4,
-                    |pins, port, reg| pins.ports[port].registers[reg],
+                    |pins, port, reg| pins.ports[port][reg],
                     3,
                     r,
                 );
@@ -370,7 +369,7 @@ impl Device for Gpio {
                     } else {
                         push_reader(
                             offset,
-                            |pins, port, reg| pins.ports[port].registers[reg],
+                            |pins, port, reg| pins.ports[port][reg],
                             p,
                             r,
                         );
