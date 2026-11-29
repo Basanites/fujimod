@@ -111,6 +111,13 @@ fn set(cpu: &dyn Cpu, r: Register, v: u32) -> Result<(), String> {
     super::set(cpu, r, v as u64)
 }
 impl Profile {
+    pub(super) fn window_clock(&self, now: u64) -> Result<fujimod_emulator_cpu::Clock, String> {
+        Ok(fujimod_emulator_cpu::Clock {
+            now,
+            phase: 0,
+            ratio: fujimod_emulator_cpu::timeline::Ratio::new(self.config.clock_hz, self.config.board_ticks_per_second)?,
+        })
+    }
     pub(super) fn validate_checkpoint(&self, saved: &Checkpoint) -> Result<(), String> {
         if saved.config != self.config
             || saved.views != self.views

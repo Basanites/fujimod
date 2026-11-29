@@ -76,13 +76,23 @@ impl Board {
             let budget = ratio
                 .budget(now, phase, end)?
                 .min(room.div_ceil(runnable.max(1) as u64));
+            let clock = Clock { now, phase, ratio };
+            let clocks = state
+                .mprofile
+                .iter()
+                .map(|profile| {
+                    profile
+                        .as_ref()
+                        .map_or(Ok(clock), |profile| profile.window_clock(now))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let mut epoch = interactive::Epoch::new(
                 self.cpus.len(),
-                Clock { now, phase, ratio },
+                clock,
                 budget,
                 fujimod_perf::EngineEndReason::OtherExit,
             );
-            epoch.fixed_end = Some(end);
+            epoch.set_fixed_clocks(end, budget, clocks)?;
             state.timeline.park(|_| false);
             state.parallel = Some(epoch);
             #[cfg(not(target_os = "emscripten"))]
