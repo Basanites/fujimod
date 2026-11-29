@@ -384,6 +384,7 @@ pub struct FastMmioRead {
 enum FastMmioReadKind {
     AtomicU16(Arc<AtomicU16>),
     AtomicU32(Arc<AtomicU32>),
+    ClockedU16(Arc<dyn Fn(u64) -> Option<u16> + Send + Sync>),
     ClockedU32(Arc<dyn Fn(u64) -> Option<u32> + Send + Sync>),
     ConsumingU32(Arc<dyn Fn() -> Option<u32> + Send + Sync>),
 }
@@ -412,6 +413,16 @@ impl FastMmioRead {
             enabled: Arc::new(AtomicBool::new(false)),
         }
     }
+    pub fn clocked_u16(
+        register_offset: u64,
+        read: Arc<dyn Fn(u64) -> Option<u16> + Send + Sync>,
+    ) -> Self {
+        Self {
+            register_offset,
+            kind: FastMmioReadKind::ClockedU16(read),
+            enabled: Arc::new(AtomicBool::new(false)),
+        }
+    }
     /// Consume a prepublished word; the device retains all completion effects.
     pub fn consuming_u32(
         register_offset: u64,
@@ -435,12 +446,14 @@ impl FastMmioRead {
         match &self.kind {
             FastMmioReadKind::AtomicU16(value) => Some(u64::from(value.load(Ordering::Acquire))),
             FastMmioReadKind::AtomicU32(value) => Some(u64::from(value.load(Ordering::Acquire))),
-            FastMmioReadKind::ClockedU32(_) | FastMmioReadKind::ConsumingU32(_) => None,
+            FastMmioReadKind::ClockedU16(_)
+            | FastMmioReadKind::ClockedU32(_)
+            | FastMmioReadKind::ConsumingU32(_) => None,
         }
     }
     fn width(&self) -> u32 {
         match self.kind {
-            FastMmioReadKind::AtomicU16(_) => 2,
+            FastMmioReadKind::AtomicU16(_) | FastMmioReadKind::ClockedU16(_) => 2,
             _ => 4,
         }
     }
@@ -461,6 +474,7 @@ impl FastMmioRead {
         match &self.kind {
             FastMmioReadKind::AtomicU16(value) => Some(u64::from(value.load(Ordering::Acquire))),
             FastMmioReadKind::AtomicU32(value) => Some(u64::from(value.load(Ordering::Acquire))),
+            FastMmioReadKind::ClockedU16(read) => read(tick?).map(u64::from),
             FastMmioReadKind::ClockedU32(read) => read(tick?).map(u64::from),
             FastMmioReadKind::ConsumingU32(read) => read().map(u64::from),
         }

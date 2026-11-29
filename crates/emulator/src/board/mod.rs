@@ -1416,7 +1416,12 @@ impl Board {
         let mut all_reads = Vec::new();
         let mut engine_reads = Vec::new();
         let mut published_reads = Vec::new();
-        for (offset, value) in self.state.borrow().bus.fast_reads(physical, bytes) {
+        let published = if self.parallel_window_ticks.is_some() {
+            self.state.borrow().bus.fast_reads_for(physical, bytes, true)
+        } else {
+            self.state.borrow().bus.fast_reads(physical, bytes)
+        };
+        for (offset, value) in published {
             let (read, atomic) = match value {
                 fujimod_emulator_devices::bus::FastReadValue::AtomicU16(value) => (
                     fujimod_emulator_cpu::FastMmioRead::atomic_u16(offset, value),
@@ -1425,6 +1430,10 @@ impl Board {
                 fujimod_emulator_devices::bus::FastReadValue::AtomicU32(value) => (
                     fujimod_emulator_cpu::FastMmioRead::atomic_u32(offset, value),
                     true,
+                ),
+                fujimod_emulator_devices::bus::FastReadValue::ClockedU16(read) => (
+                    fujimod_emulator_cpu::FastMmioRead::clocked_u16(offset, read),
+                    false,
                 ),
                 fujimod_emulator_devices::bus::FastReadValue::ClockedU32(read) => (
                     fujimod_emulator_cpu::FastMmioRead::clocked_u32(offset, read),

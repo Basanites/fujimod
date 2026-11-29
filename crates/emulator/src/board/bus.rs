@@ -585,6 +585,14 @@ impl Bus {
     /// Device declarations are relative to their registered windows; return
     /// offsets relative to the requested mapping for the CPU backend.
     pub(super) fn fast_reads(&self, physical_base: u64, bytes: usize) -> Vec<(u64, FastReadValue)> {
+        self.fast_reads_for(physical_base, bytes, false)
+    }
+    pub(super) fn fast_reads_for(
+        &self,
+        physical_base: u64,
+        bytes: usize,
+        windowed: bool,
+    ) -> Vec<(u64, FastReadValue)> {
         let Some(physical_end) = physical_base.checked_add(bytes as u64) else {
             return Vec::new();
         };
@@ -594,9 +602,12 @@ impl Bus {
                 let Some(mapping_end) = mapping.base.checked_add(mapping.size) else {
                     continue;
                 };
-                for FastReadWord { offset, value } in
+                let published = if windowed {
+                    node.device.windowed_fast_reads(mapping.base, mapping.size)
+                } else {
                     node.device.fast_reads(mapping.base, mapping.size)
-                {
+                };
+                for FastReadWord { offset, value } in published {
                     let Some(address) = mapping.base.checked_add(offset) else {
                         continue;
                     };

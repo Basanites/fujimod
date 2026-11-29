@@ -31,6 +31,7 @@ pub struct HostRequest {
 pub enum FastReadValue {
     AtomicU16(Arc<AtomicU16>),
     AtomicU32(Arc<AtomicU32>),
+    ClockedU16(Arc<dyn Fn(u64) -> Option<u16> + Send + Sync>),
     ClockedU32(Arc<dyn Fn(u64) -> Option<u32> + Send + Sync>),
     /// Consume only prepublished data; decline before IRQ, DMA, deadline or
     /// other framework-visible effects. The device owns the shared cursor and
@@ -40,7 +41,7 @@ pub enum FastReadValue {
 impl FastReadValue {
     pub fn width(&self) -> u64 {
         match self {
-            Self::AtomicU16(_) => 2,
+            Self::AtomicU16(_) | Self::ClockedU16(_) => 2,
             _ => 4,
         }
     }
@@ -463,6 +464,11 @@ pub trait Device: Send + std::any::Any {
     /// completion and other framework effects must use the ordinary callback.
     fn fast_reads(&self, _window_base: u64, _window_size: u64) -> Vec<FastReadWord> {
         Vec::new()
+    }
+    /// Publications for concurrent processor windows. Devices can use the
+    /// accessor's tick to decline a snapshot when a device deadline is due.
+    fn windowed_fast_reads(&self, window_base: u64, window_size: u64) -> Vec<FastReadWord> {
+        self.fast_reads(window_base, window_size)
     }
     /// Full typed mutable state, including pending operations and owned input
     /// parts. Unsupported models refuse; diagnostic `save()` is not a fallback.
