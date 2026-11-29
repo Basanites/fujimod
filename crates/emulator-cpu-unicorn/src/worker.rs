@@ -23,6 +23,8 @@ use std::thread::{self, JoinHandle};
 #[path = "rprofile/worker/durable.rs"]
 mod durable;
 
+const SCR_EL3: Register = Register::Arm64System(arm::SystemRegister::from_encoding(0xf088));
+
 /// Inputs needed to construct one native R-profile processor on its owner
 /// thread.
 pub struct Config {
@@ -71,6 +73,7 @@ pub struct CpuWorker {
     stopped_progress: Cell<Option<u64>>,
     stopped_pc: Cell<Option<u64>>,
     stopped_pstate: Cell<Option<u64>>,
+    stopped_scr_el3: Cell<Option<u64>>,
     loop_window: Cell<Option<bool>>,
     next_clock: Cell<Option<Clock>>,
     pending_callback: RefCell<
@@ -394,6 +397,7 @@ fn spawn_engine(
                 stopped_progress: Cell::new(None),
                 stopped_pc: Cell::new(None),
                 stopped_pstate: Cell::new(None),
+                stopped_scr_el3: Cell::new(None),
                 loop_window: Cell::new(Some(false)),
                 next_clock: Cell::new(None),
                 pending_callback: RefCell::new(None),
@@ -454,6 +458,7 @@ enum Event {
         progress: Option<u64>,
         pc: Option<u64>,
         pstate: Option<u64>,
+        scr_el3: Option<u64>,
     },
 }
 
@@ -1026,6 +1031,7 @@ impl WorkerLoop {
                         progress: engine.progress(),
                         pc: read_scalar(cpu, Register::Pc),
                         pstate: read_scalar(cpu, Register::Pstate),
+                        scr_el3: None,
                     });
                     self.notify_wakeup();
                 }
@@ -1186,6 +1192,7 @@ fn serve(
     events: Sender<Event>,
     ready: Sender<Result<Ready, String>>,
 ) {
+    let windowed_aprofile = matches!(&config, EngineConfig::Aprofile { window: Some(_), .. });
     let mut context = Box::new(WorkerLoop {
         commands: RefCell::new(commands),
         events: events.clone(),
@@ -1331,12 +1338,14 @@ fn serve(
                 let progress = engine.progress();
                 let pc = read_scalar(cpu, Register::Pc);
                 let pstate = read_scalar(cpu, Register::Pstate);
+                let scr_el3 = windowed_aprofile.then(|| read_scalar(cpu, SCR_EL3)).flatten();
                 let _ = events.send(Event::RunComplete {
                     id,
                     result,
                     progress,
                     pc,
                     pstate,
+                    scr_el3,
                 });
                 context.notify_wakeup();
                 if context.shutdown.get() {
@@ -1902,6 +1911,7 @@ impl CpuWorker {
         self.stopped_progress.set(None);
         self.stopped_pc.set(None);
         self.stopped_pstate.set(None);
+        self.stopped_scr_el3.set(None);
         self.loop_window.set(None);
         self.pending_callback.borrow_mut().take();
         self.run_result.borrow_mut().take();
@@ -1976,12 +1986,14 @@ impl CpuWorker {
                 progress,
                 pc,
                 pstate,
+                scr_el3,
             } if id == run.sequence() => {
                 self.running.set(false);
                 self.mprofile_batch.set(None);
                 self.stopped_progress.set(progress);
                 self.stopped_pc.set(pc);
                 self.stopped_pstate.set(pstate);
+                self.stopped_scr_el3.set(scr_el3);
                 self.loop_window.set(Some(false));
                 *self.run_result.borrow_mut() = Some(result.clone());
                 Ok(RunStatus::Complete(result))
@@ -2138,6 +2150,11 @@ impl Cpu for CpuWorker {
         Ok(())
     }
     fn read_register(&self, register: Register, out: &mut [u8]) -> Result<usize, String> {
+        let cache_scr = register == SCR_EL3 && self.pending_interrupts.is_some() && !self.running.get();
+        if cache_scr && out.len() >= 8 && let Some(scr) = self.stopped_scr_el3.get() {
+            out[..8].copy_from_slice(&scr.to_le_bytes());
+            return Ok(8);
+        }
         let pc_width = if self.model == Model::ArmV8A { 8 } else { 4 };
         if matches!(register, Register::Pc | arm::PC)
             && out.len() >= pc_width
@@ -2164,6 +2181,9 @@ impl Cpu for CpuWorker {
                 if bytes.len() > out.len() {
                     return Err("worker register width exceeds output buffer".into());
                 }
+                if cache_scr && let Ok(bytes) = bytes.as_slice().try_into() {
+                    self.stopped_scr_el3.set(Some(u64::from_le_bytes(bytes)));
+                }
                 out[..bytes.len()].copy_from_slice(&bytes);
                 Ok(bytes.len())
             }
@@ -2171,6 +2191,9 @@ impl Cpu for CpuWorker {
         }
     }
     fn write_register(&self, register: Register, bytes: &[u8]) -> Result<(), String> {
+        if register == SCR_EL3 {
+            self.stopped_scr_el3.set(None);
+        }
         if matches!(register, Register::Pc | arm::PC) {
             self.stopped_pc.set(None);
             self.stopped_pstate.set(None);
@@ -2587,6 +2610,7 @@ impl Cpu for CpuWorker {
         self.stopped_progress.set(None);
         self.stopped_pc.set(None);
         self.stopped_pstate.set(None);
+        self.stopped_scr_el3.set(None);
         self.loop_window.set(None);
         Ok(())
     }
@@ -3141,6 +3165,34 @@ mod tests {
         assert_eq!(read_scalar(&cpu, Register::X(0)), Some(10));
         assert_eq!(read_scalar(&cpu, Register::X(1)), Some(121));
         assert_eq!(read_scalar(&cpu, Register::X(2)), Some(122));
+    }
+
+    #[test]
+    fn window_worker_publishes_security_register_at_the_boundary() {
+        let cpu = spawn_window_aprofile(
+            1 << 20,
+            SharedMemory::default(),
+            code::CodeTracker::default(),
+        )
+        .unwrap();
+        cpu.set_execution_policy(ExecutionPolicy::Interactive).unwrap();
+        cpu.map_zeroed(0x1000, 4096, 7).unwrap();
+        cpu.write_register(Register::Pstate, &0x3cdu64.to_le_bytes()).unwrap();
+        let initial = read_scalar(&cpu, SCR_EL3).unwrap();
+        let snapshot = cpu.snapshot(None).unwrap();
+        cpu.write_register(Register::X(0), &(initial ^ 1).to_le_bytes()).unwrap();
+        write_words(&cpu, 0x1000, &[0xd51e_1100]); // msr SCR_EL3, x0
+        one_step(&cpu, 0x1000).unwrap();
+        let calls = cpu.rpc_calls.get();
+        assert_eq!(read_scalar(&cpu, SCR_EL3).unwrap() & 1, (initial ^ 1) & 1);
+        assert_eq!(cpu.rpc_calls.get(), calls);
+
+        cpu.write_register(SCR_EL3, &initial.to_le_bytes()).unwrap();
+        assert_eq!(read_scalar(&cpu, SCR_EL3), Some(initial));
+        cpu.write_register(SCR_EL3, &(initial ^ 1).to_le_bytes()).unwrap();
+        assert_ne!(read_scalar(&cpu, SCR_EL3), Some(initial));
+        cpu.restore(&*snapshot).unwrap();
+        assert_eq!(read_scalar(&cpu, SCR_EL3), Some(initial));
     }
 
     #[test]
