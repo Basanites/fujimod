@@ -104,6 +104,27 @@ pub struct RunToken {
     owner: Identity,
     sequence: u64,
 }
+
+/// Per-core instruction credit for overlapping runs. A parked core publishes
+/// `u64::MAX` and stops limiting its peers.
+pub struct RunTurn {
+    pub progress: Arc<[AtomicU64]>,
+    pub core: usize,
+    pub start: u64,
+    pub lead: u64,
+}
+
+impl RunTurn {
+    pub fn publish(&self, retired: u64) {
+        self.progress[self.core].store(self.start.saturating_add(retired), Ordering::Release);
+    }
+
+    pub fn credit(&self, retired: u64) -> u64 {
+        let ours = self.start.saturating_add(retired);
+        self.progress.iter().map(|peer| peer.load(Ordering::Acquire))
+            .min().unwrap_or(ours).saturating_add(self.lead).saturating_sub(ours)
+    }
+}
 impl RunToken {
     pub const fn new(owner: Identity, sequence: u64) -> Self {
         Self { owner, sequence }
@@ -301,6 +322,30 @@ pub enum Access {
 pub enum Interrupt {
     Irq,
     Fiq,
+}
+
+/// Interrupt levels published to a processor from another host thread.
+#[derive(Default)]
+pub struct InterruptPins(AtomicU32);
+
+impl InterruptPins {
+    pub fn levels(&self) -> (bool, bool) {
+        let bits = self.0.load(Ordering::Acquire);
+        (bits & 1 != 0, bits & 2 != 0)
+    }
+
+    pub fn publish(&self, irq: bool, fiq: bool) {
+        self.0.store(u32::from(irq) | (u32::from(fiq) << 1), Ordering::Release);
+    }
+
+    pub fn set(&self, line: Interrupt, asserted: bool) {
+        let mask = match line { Interrupt::Irq => 1, Interrupt::Fiq => 2 };
+        if asserted {
+            self.0.fetch_or(mask, Ordering::Release);
+        } else {
+            self.0.fetch_and(!mask, Ordering::Release);
+        }
+    }
 }
 /// Guest accesses to a mapped device. Offsets are relative to the mapping;
 /// widths are in bytes. Host inspection never invokes these callbacks.
@@ -1039,6 +1084,10 @@ pub trait Cpu {
             "backend does not support asynchronous runs".into(),
         ))
     }
+    /// Start a run whose block admissions honor shared instruction credit.
+    fn start_turn(&self, _request: Run, _turn: RunTurn) -> Result<RunToken, ExecutionError> {
+        Err("backend does not support shared instruction credit".into())
+    }
     /// Start a batch and return its token before serving observations.
     /// # Safety
     /// Callback data must remain valid on the owner thread through run
@@ -1100,6 +1149,9 @@ pub trait Cpu {
     /// Declared R-profile CP14 identity input, changed only while paused.
     fn rprofile_identity(&self, _value: Option<u32>) -> Result<u32, String> {
         Err("backend has no R-profile identity input".into())
+    }
+    fn interrupt_pins(&self) -> Option<Arc<InterruptPins>> {
+        None
     }
     fn set_interrupt(&self, _line: Interrupt, _asserted: bool) -> Result<(), String> {
         Err("this backend does not expose architectural interrupt inputs".into())

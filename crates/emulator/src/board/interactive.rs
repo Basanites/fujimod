@@ -73,6 +73,9 @@ impl Epoch {
     pub(super) fn room(&self, core: usize) -> u64 {
         self.limit.saturating_sub(self.progress[core])
     }
+    pub(super) fn entered(&self, core: usize) -> u64 {
+        self.progress[core]
+    }
     /// Whether the cohort runs another segment. It ends when its first core
     /// reaches the limit: a peer that executed less does not run on alone,
     /// because shared memory shows it every store the exhausted cores made

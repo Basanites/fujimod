@@ -110,6 +110,10 @@ impl Cpu for Core {
         e.clock.set(Some(clock));
         Ok(())
     }
+    fn set_fast_counters(&self, counters: Option<FastCounters>) -> Result<(), String> {
+        self.execution.fast_counters.set(counters);
+        Ok(())
+    }
     fn exception_entries(&self) -> Option<armv7a::Entries> {
         self.execution.a32.then(|| self.execution.entries.get())
     }
@@ -463,7 +467,7 @@ impl Cpu for Core {
     fn set_interrupt(&self, line: Interrupt, asserted: bool) -> Result<(), String> {
         let e = &self.execution;
         if let Some(pending) = &e.pending_interrupts {
-            set_interrupt_level(pending, line, asserted);
+            pending.set(line, asserted);
             return Ok(());
         }
         let pin = match line {
@@ -547,7 +551,7 @@ impl Cpu for Core {
         e.irq.set(s.irq);
         e.fiq.set(s.fiq);
         if let Some(pending) = &e.pending_interrupts {
-            pending.store(u32::from(s.irq) | (u32::from(s.fiq) << 1), Ordering::Release);
+            pending.publish(s.irq, s.fiq);
         }
         e.count.set(0);
         e.reset();

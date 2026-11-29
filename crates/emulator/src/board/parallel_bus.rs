@@ -1,13 +1,18 @@
 //! Guest MMIO executed on CPU workers. The board owns devices between windows
 //! to advance deadlines, publish outputs and inspect or checkpoint state.
+use super::interrupts::shared::SharedGic;
 use super::memory::DmaView;
-use fujimod_emulator_cpu::SharedMmio;
+use fujimod_emulator_cpu::{
+    SharedMmio,
+    timeline::{Event, Target},
+};
 use fujimod_emulator_devices::{
-    Cx, Device, Host, PostedWrite, Record, graph::Mapping, graphics::scanout::Frame,
+    Cx, Device, Host, PostedWrite, Record, gic::InterruptController, graph::Mapping,
+    graphics::scanout::Frame,
 };
 use std::sync::{
-    Arc, Mutex, RwLock,
-    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, OnceLock, RwLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 type Model = Option<Box<dyn Device>>;
@@ -66,21 +71,42 @@ pub(super) struct Route {
 #[derive(Default)]
 pub(super) struct WindowServices {
     current: RwLock<Option<Window>>,
+    gic: OnceLock<SharedGic>,
 }
 struct Window {
     dma: DmaView,
     workers: usize,
     pending: Mutex<Vec<(u64, Effect)>>,
+    earliest: Vec<AtomicU64>,
+    dma_pending: Vec<AtomicBool>,
+    gic: Option<SharedGic>,
 }
 impl WindowServices {
-    pub(super) fn begin(&self, dma: DmaView, workers: usize) {
+    pub(super) fn install_gic(&self, gic: SharedGic) {
+        assert!(self.gic.set(gic).is_ok());
+    }
+
+    pub(super) fn begin(&self, dma: DmaView, workers: usize, devices: usize, events: Vec<Event>) {
         let mut window = self.current.write().unwrap();
         assert!(window.is_none());
-        *window = Some(Window {
+        let next = Window {
             dma,
             workers,
             pending: Mutex::new(Vec::new()),
-        });
+            earliest: (0..devices).map(|_| AtomicU64::new(u64::MAX)).collect(),
+            dma_pending: (0..devices).map(|_| AtomicBool::new(false)).collect(),
+            gic: self.gic.get().cloned(),
+        };
+        for event in events {
+            if let Target::DeviceEvent(device) = event.target {
+                next.earliest[device].fetch_min(event.at, Ordering::Relaxed);
+                next.pending
+                    .lock()
+                    .unwrap()
+                    .push((event.at, Effect::Existing(event)));
+            }
+        }
+        *window = Some(next);
     }
 
     pub(super) fn finish(&self) -> Vec<(u64, Effect)> {
@@ -89,6 +115,69 @@ impl WindowServices {
             .unwrap()
             .take()
             .map_or_else(Vec::new, |window| window.pending.into_inner().unwrap())
+    }
+}
+
+impl Window {
+    fn publish(&self, device: usize, tick: u64, effects: Vec<Effect>) -> Result<(), String> {
+        if effects.is_empty() {
+            return Ok(());
+        }
+        if effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Write(..) | Effect::Posted(_)))
+        {
+            self.dma_pending[device].store(true, Ordering::Release);
+        }
+        let mut gic = self
+            .gic
+            .clone()
+            .filter(|_| !self.dma_pending[device].load(Ordering::Acquire));
+        let mut pending = self.pending.lock().unwrap();
+        for effect in effects {
+            if let Some(gic) = gic.as_mut() {
+                match effect {
+                    Effect::SpiLevel(line, high) => {
+                        gic.set_spi(line as usize, high)?;
+                        continue;
+                    }
+                    Effect::SpiPulse(line) => {
+                        gic.pulse_spi(line as usize)?;
+                        continue;
+                    }
+                    _ => (),
+                }
+            }
+            if let Some((device, at, _)) = effect.scheduled() {
+                self.earliest[device].fetch_min(at, Ordering::Release);
+            }
+            pending.push((tick, effect));
+        }
+        Ok(())
+    }
+
+    /// Settle only the accessing device. The barrier still delivers the
+    /// resulting DMA, pins and other external effects in guest-time order.
+    fn take_due(&self, device: usize, tick: u64) -> Option<(u64, u64)> {
+        let earliest = &self.earliest[device];
+        if earliest.load(Ordering::Acquire) > tick {
+            return None;
+        }
+        let mut pending = self.pending.lock().unwrap();
+        let next = pending
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (_, effect))| {
+                let (target, at, token) = effect.scheduled()?;
+                (target == device).then_some((at, index, token))
+            })
+            .min();
+        earliest.store(next.map_or(u64::MAX, |(at, _, _)| at), Ordering::Release);
+        let (at, index, token) = next.filter(|(at, _, _)| *at <= tick)?;
+        if let Effect::Existing(event) = pending.remove(index).1 {
+            pending.push((at, Effect::Consumed(event.sequence)));
+        }
+        Some((at, token))
     }
 }
 
@@ -121,6 +210,28 @@ impl SharedMmio for Port {
         }
         let mask = u64::MAX >> (64 - size * 8);
         route.target.touched.store(true, Ordering::Relaxed);
+        while let Some((at, token)) = window.take_due(route.id, tick) {
+            let mut host = AccessHost {
+                tick: at,
+                window,
+                effects: Vec::new(),
+            };
+            let mut cx = Cx::new(&mut host, self.core, 0, route.id);
+            model.event(&mut cx, token);
+            let result = access_outcome(&mut cx);
+            let posted = cx.take_posted_writes();
+            drop(cx);
+            host.effects.extend(posted.into_iter().map(Effect::Posted));
+            if let Err(error) = window.publish(route.id, at, host.effects) {
+                return Some(Err(error));
+            }
+            if let Err(reason) = result {
+                return Some(Err(format!(
+                    "{} event {token} at tick {at}: {reason}",
+                    model.name()
+                )));
+            }
+        }
         if value.is_none()
             && let Some(word) = model.read_without_advance(address, size as u8, tick)
         {
@@ -139,20 +250,14 @@ impl SharedMmio for Port {
         } else {
             model.read(&mut cx, address, size as u8) & mask
         };
-        let unsupported = cx.is_unmodeled();
-        let refusal = cx.take_refusal();
+        let outcome = access_outcome(&mut cx);
         let posted = cx.take_posted_writes();
         drop(cx);
         host.effects.extend(posted.into_iter().map(Effect::Posted));
-        if !host.effects.is_empty() {
-            window
-                .pending
-                .lock()
-                .unwrap()
-                .extend(host.effects.into_iter().map(|e| (tick, e)));
+        if let Err(error) = window.publish(route.id, tick, host.effects) {
+            return Some(Err(error));
         }
-        if unsupported || refusal.is_some() {
-            let message = refusal.as_deref().unwrap_or("unmodeled access");
+        if let Err(message) = outcome {
             return Some(Err(format!(
                 "{} CPU{} {} {address:#x}/{size} at tick {tick}: {message}",
                 model.name(),
@@ -164,8 +269,20 @@ impl SharedMmio for Port {
     }
 }
 
+fn access_outcome(cx: &mut Cx<'_>) -> Result<(), String> {
+    if let Some(reason) = cx.take_refusal() {
+        return Err(reason);
+    }
+    if cx.is_unmodeled() {
+        return Err("unmodeled access".into());
+    }
+    Ok(())
+}
+
 pub(super) enum Effect {
     Schedule { device: usize, at: u64, token: u64 },
+    Existing(Event),
+    Consumed(u64),
     SpiLevel(u32, bool),
     SpiPulse(u32),
     CoreLevel(usize, u32, bool),
@@ -183,12 +300,26 @@ pub(super) enum Effect {
     PowerOff,
 }
 impl Effect {
+    fn scheduled(&self) -> Option<(usize, u64, u64)> {
+        match *self {
+            Self::Schedule { device, at, token }
+            | Self::Existing(Event {
+                target: Target::DeviceEvent(device),
+                at,
+                token,
+                ..
+            }) => Some((device, at, token)),
+            _ => None,
+        }
+    }
+
     pub(super) fn apply(
         self,
         bus: &mut super::bus::Bus,
         host: &mut super::Services<'_>,
     ) -> Result<(), String> {
         match self {
+            Self::Existing(_) | Self::Consumed(_) => unreachable!("worker event bookkeeping"),
             Self::Schedule { device, at, token } => {
                 host.schedule(device, at.max(host.now()), token)
             }

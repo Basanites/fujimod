@@ -2,9 +2,17 @@
 use super::*;
 use fujimod_emulator_cpu::{
     Clock, ExecutionError, MProfileAction, MProfileBatchCallback, MProfileObservation, Model,
-    RunStatus, RunToken, arm::thumb,
+    RunStatus, RunToken, RunTurn, arm::thumb,
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 use std::time::Instant;
+
+// Software interrupts coordinate CPUs that may briefly spin with IRQs masked.
+// Bound the difference in executed entries while that hardware work is live.
+const SOFTWARE_INTERRUPT_LEAD: u64 = 32;
 
 struct MProfileContext<'a> {
     state: &'a RefCell<State>,
@@ -81,13 +89,22 @@ impl Board {
                     && state.device_guard.is_none()
                     && !state.memory.watching_writes();
                 if host_devices {
-                    self.window_services
-                        .begin(state.memory.dma_view(), state.device_workers);
+                    self.window_services.begin(
+                        state.memory.dma_view(),
+                        state.device_workers,
+                        state.bus.len(),
+                        state.timeline.device_events_through(end),
+                    );
                     state.bus.lend_worker_devices();
                 }
             }
         }
-        let result = self.run_window_processors();
+        let result = loop {
+            match self.run_window_processors() {
+                Ok(true) if !self.host_pause.get() => continue,
+                result => break result,
+            }
+        };
         let mut state = self.state.borrow_mut();
         let epoch = state.parallel.take().unwrap();
         #[cfg(not(target_os = "emscripten"))]
@@ -137,6 +154,7 @@ impl Board {
         mprofile: Option<&MProfileContext<'_>>,
         budget: u64,
         clock: Clock,
+        turn: Option<RunTurn>,
     ) -> Result<RunToken, String> {
         let cpu = &*self.cpus[core];
         if cpu.features().guest_clock {
@@ -160,12 +178,14 @@ impl Board {
                 data: (cx as *const MProfileContext<'_>).cast_mut().cast(),
             };
             unsafe { cpu.start_mprofile_batch(request, observe) }.map_err(|e| e.to_string())
+        } else if let Some(turn) = turn {
+            cpu.start_turn(request, turn).map_err(|e| e.to_string())
         } else {
             cpu.start_run(request).map_err(|e| e.to_string())
         }
     }
 
-    fn run_window_processors(&self) -> Result<(), String> {
+    fn run_window_processors(&self) -> Result<bool, String> {
         let contexts: Vec<_> = self
             .cpus
             .iter()
@@ -203,19 +223,43 @@ impl Board {
                     state.waiting[cx.core] = false;
                 }
             }
+            let epoch = state.parallel.as_ref().unwrap();
             state
                 .released
                 .iter()
                 .zip(&state.waiting)
-                .map(|(&released, &waiting)| !released || waiting)
+                .enumerate()
+                .map(|(core, (&released, &waiting))| !released || waiting || epoch.room(core) == 0)
                 .collect::<Vec<_>>()
         };
+        let bounded = self.state.borrow().software_interrupt_work();
+        let starts = bounded.then(|| {
+            let state = self.state.borrow();
+            let epoch = state.parallel.as_ref().unwrap();
+            (0..self.cpus.len())
+                .map(|core| epoch.entered(core))
+                .collect::<Vec<_>>()
+        });
+        let turns = bounded.then(|| {
+            self.cpus
+                .iter()
+                .zip(&completed)
+                .map(|(cpu, &done)| {
+                    AtomicU64::new(if !done && cpu.model() == Model::ArmV8A {
+                        0
+                    } else {
+                        u64::MAX
+                    })
+                })
+                .collect::<Arc<[_]>>()
+        });
+        let mut boundary_change = false;
         let mut runs = vec![None; self.cpus.len()];
         let mut failure = None;
         let mut stopping = false;
         loop {
             let generation = self.run_wakeup.generation();
-            let should_stop = failure.is_some() || {
+            let should_stop = boundary_change || failure.is_some() || {
                 let state = self.state.borrow();
                 self.host_pause.get()
                     || state.error.is_some()
@@ -240,13 +284,17 @@ impl Board {
                     let result = match cpu.poll_run(token) {
                         Ok(RunStatus::Running) => continue,
                         Ok(RunStatus::CallbackPending) => {
-                            let result = if stopping || failure.is_some() {
+                            let result = if (stopping && !boundary_change) || failure.is_some() {
                                 cpu.cancel_pending_callback(token)
                             } else {
                                 cpu.service_pending_callback(token)
                             };
                             if let Err(error) = result {
                                 failure.get_or_insert_with(|| error.to_string());
+                            }
+                            if !stopping && cpu.model() == Model::ArmV8A {
+                                boundary_change |=
+                                    self.state.borrow().software_interrupt_work() != bounded;
                             }
                             made_progress = true;
                             continue;
@@ -285,15 +333,13 @@ impl Board {
                         failure.get_or_insert(error);
                     }
                     if failure.is_none() && !stopping && cpu.model() == Model::ArmV8A {
-                        if let Err(error) = state
-                            .deliver_processor_security(cpu, core)
-                            .and_then(|()| state.publish_window_pins(&self.cpus))
-                        {
+                        if let Err(error) = state.deliver_processor_security(cpu, core) {
                             failure = Some(error);
                         }
+                        boundary_change |= state.software_interrupt_work() != bounded;
                     }
                 }
-                if stopping || failure.is_some() || completed[core] {
+                if stopping || boundary_change || failure.is_some() || completed[core] {
                     continue;
                 }
                 let mut state = self.state.borrow_mut();
@@ -301,8 +347,20 @@ impl Board {
                 let budget = epoch.room(core);
                 if !state.released[core] || state.waiting[core] || budget == 0 {
                     completed[core] = true;
+                    if let Some(turns) = &turns {
+                        turns[core].store(u64::MAX, Ordering::Release);
+                    }
                     continue;
                 }
+                let turn = turns
+                    .as_ref()
+                    .filter(|_| cpu.model() == Model::ArmV8A)
+                    .map(|turns| RunTurn {
+                        progress: turns.clone(),
+                        core,
+                        start: epoch.entered(core) - starts.as_ref().unwrap()[core],
+                        lead: SOFTWARE_INTERRUPT_LEAD,
+                    });
                 let clock = match epoch.clock(core) {
                     Ok(clock) => clock,
                     Err(error) => {
@@ -312,7 +370,13 @@ impl Board {
                 };
                 state.accounted[core] = 0;
                 drop(state);
-                match self.start_window_processor(core, contexts[core].as_ref(), budget, clock) {
+                match self.start_window_processor(
+                    core,
+                    contexts[core].as_ref(),
+                    budget,
+                    clock,
+                    turn,
+                ) {
                     Ok(token) => {
                         *run = Some(token);
                         made_progress = true;
@@ -322,7 +386,7 @@ impl Board {
             }
             if runs.iter().all(Option::is_none) {
                 let error = self.state.borrow_mut().error.take();
-                return failure.or(error).map_or(Ok(()), Err);
+                return failure.or(error).map_or(Ok(boundary_change), Err);
             }
             if !made_progress {
                 self.run_wakeup.wait_for_change(generation);
@@ -332,6 +396,12 @@ impl Board {
 }
 
 impl State {
+    fn software_interrupt_work(&self) -> bool {
+        self.interrupts
+            .as_ref()
+            .is_some_and(|map| map.gic.software_interrupt_work())
+    }
+
     pub(super) fn window_tick(&self, core: usize) -> Result<Option<u64>, String> {
         self.parallel
             .as_ref()
@@ -357,9 +427,7 @@ impl State {
         if let Some(gic) = self.interrupts.as_mut()
             && let Some(result) = gic.access(core, address, size, value)
         {
-            let result = result?;
-            self.publish_window_pins(cpus)?;
-            return Ok(result);
+            return result;
         }
         let pc = scalar(&*cpus[core], Register::Pc)?;
         self.memory_access = value.is_some();
@@ -367,23 +435,7 @@ impl State {
             bus.access(host, core, pc, address, size, value)
         });
         self.memory_access = false;
-        self.publish_window_pins(cpus)?;
         result
-    }
-
-    pub(super) fn publish_window_pins(&mut self, cpus: &[Rc<dyn Cpu>]) -> Result<(), String> {
-        let Some(g) = self.interrupts.as_ref() else {
-            return Ok(());
-        };
-        for (core, cpu) in cpus.iter().enumerate().take(g.cores) {
-            let pins = g.gic.pins(core)?;
-            if pins != self.pins[core] {
-                cpu.set_interrupt(Interrupt::Irq, pins.0)?;
-                cpu.set_interrupt(Interrupt::Fiq, pins.1)?;
-                self.pins[core] = pins;
-            }
-        }
-        Ok(())
     }
 
     #[cfg(not(target_os = "emscripten"))]
@@ -393,6 +445,14 @@ impl State {
         end: u64,
         mut effects: Vec<(u64, parallel_bus::Effect)>,
     ) -> Result<(), String> {
+        effects.retain(|(_, effect)| match *effect {
+            parallel_bus::Effect::Existing(_) => false,
+            parallel_bus::Effect::Consumed(sequence) => {
+                self.timeline.cancel_event(sequence);
+                false
+            }
+            _ => true,
+        });
         effects.sort_by_key(|(at, _)| *at);
         self.refresh_deadlines()?;
         self.refresh_processors()?;

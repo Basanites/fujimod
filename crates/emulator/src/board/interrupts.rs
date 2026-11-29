@@ -1,5 +1,7 @@
 //! Architectural GIC register windows, including the banked GICv2 CPU interface.
 use fujimod_emulator_devices::gic::{InterruptController, SecurityStates};
+#[cfg(not(target_os = "emscripten"))]
+pub(super) mod shared;
 
 pub enum InterruptRegisters {
     GicV2 {

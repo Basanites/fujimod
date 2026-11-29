@@ -80,6 +80,7 @@ pub struct Memory {
     trackers: Vec<fujimod_emulator_cpu::memory::pages::Tracker>,
     pub(super) code_tracker: fujimod_emulator_cpu::code::CodeTracker,
     pub(super) all_code_writers_report: bool,
+    pub(super) window_dma_tracking: bool,
     pub(super) observation: RefCell<Option<std::rc::Weak<RefCell<super::observation::Records>>>>,
     pub(super) preservation:
         RefCell<Option<std::rc::Weak<RefCell<super::preservation::PreservationRecords>>>>,

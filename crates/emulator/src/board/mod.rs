@@ -1397,7 +1397,11 @@ impl Board {
         if state.interrupts.as_ref().is_none_or(|g| core >= g.cores) {
             return Err("A-profile timers require this core's interrupt controller".into());
         }
-        state.aprofile[core] = Some(aprofile::Profile::new(config)?);
+        let profile = aprofile::Profile::new(config)?;
+        if self.parallel_window_ticks.is_some() {
+            self.cpus[core].set_fast_counters(Some(profile.fast_counters()))?;
+        }
+        state.aprofile[core] = Some(profile);
         state.refresh_processors()
     }
     pub fn map_mmio(
@@ -4002,8 +4006,14 @@ impl State {
                     .system(core, r, write)?,
             )
         } else if let Some(p) = self.aprofile[core].as_mut() {
-            p.access(r, tick, write)?
-                .or(p.implementation_access(&mut self.implementation_cluster, r, write)?)
+            let result = p.access(r, tick, write)?
+                .or(p.implementation_access(&mut self.implementation_cluster, r, write)?);
+            if self.parallel.as_ref().is_some_and(|epoch| epoch.fixed_end.is_some())
+                && write.is_some() && matches!(r, 0xdce0..=0xdce8 | 0xdcf0)
+            {
+                cpu.set_fast_counters(Some(p.fast_counters()))?;
+            }
+            result
         } else {
             None
         };
@@ -4271,7 +4281,12 @@ impl Host for Services<'_> {
             .filter(|&core| self.execution_policy == ExecutionPolicy::Exact && self.code_run.is_running(core))
             .and_then(|core| self.mprofile[core].as_ref());
         let mut can_finish_slice = profile.is_some();
-        let result = self.memory.write_dma(self.cpus, self.exclusive, address, bytes, |physical, size| {
+        let notify = if self.execution_policy == ExecutionPolicy::Interactive && self.memory.window_dma_tracking {
+            &[]
+        } else {
+            self.cpus
+        };
+        let result = self.memory.write_dma(notify, self.exclusive, address, bytes, |physical, size| {
             if can_finish_slice {
                 can_finish_slice = profile.is_some_and(|p| !p.maps_physical(physical, size));
             }

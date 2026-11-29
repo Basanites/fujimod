@@ -644,6 +644,9 @@ impl Graph {
             shared_memory.exclusive_domain(),
         )?;
         ram.all_code_writers_report = options.engine == RunEngine::Unicorn;
+        // Each fixed-window engine subscribes to this backing tracker and
+        // consumes writes before re-entering guest code.
+        ram.window_dma_tracking = options.parallel_window_ticks.is_some();
         #[cfg(not(target_os = "emscripten"))]
         {
             // Legacy worker cohorts retain their existing code coherence.
@@ -697,6 +700,17 @@ impl Graph {
             Some((tick, counts)) => (tick, Some(counts)),
             None => (0, None),
         };
+        #[cfg(not(target_os = "emscripten"))]
+        let (interrupts, shared_gic) = match (options.parallel_window_ticks, interrupts) {
+            (Some(_), Some(map)) => {
+                let pins = cpus.iter().take(map.cores).map(|cpu| {
+                    cpu.interrupt_pins().ok_or("windowed GIC needs atomic processor pins")
+                }).collect::<Result<Vec<_>, _>>()?;
+                let gic = super::interrupts::shared::SharedGic::new(map.gic, pins);
+                (Some(InterruptMap { gic: Box::new(gic.clone()), ..map }), Some(gic))
+            }
+            (_, interrupts) => (interrupts, None),
+        };
         let mut board = Board::new_at(
             cpus,
             bus,
@@ -717,6 +731,10 @@ impl Graph {
             }
         }
         board.parallel_window_ticks = options.parallel_window_ticks;
+        #[cfg(not(target_os = "emscripten"))]
+        if let Some(gic) = shared_gic {
+            board.window_services.install_gic(gic);
+        }
         board.translation_cache_size_bytes = translation_cache_size_bytes;
         board.state.borrow_mut().decoders = super::decoder::Decoders::new(self.decoders);
         board.mappings = self.mappings.clone();

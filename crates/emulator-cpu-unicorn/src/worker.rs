@@ -50,7 +50,7 @@ pub struct CpuWorker {
     external_mprofile: bool,
     reports_worker_writes: bool,
     board_exclusives: bool,
-    pending_interrupts: Option<Arc<AtomicU32>>,
+    pending_interrupts: Option<Arc<InterruptPins>>,
     execution_policy: Cell<ExecutionPolicy>,
     features: Features,
     thumb_accounting: Option<NonNull<ThumbBlockAccounting>>,
@@ -181,7 +181,7 @@ pub fn spawn_window_aprofile(
     spawn_engine(
         EngineConfig::Aprofile {
             board_exclusives: true,
-            window: Some((tracker, Arc::new(AtomicU32::new(0)))),
+            window: Some((tracker, Arc::default())),
         },
         cache_bytes,
         memory,
@@ -222,7 +222,7 @@ enum EngineConfig {
     Armv7a,
     Aprofile {
         board_exclusives: bool,
-        window: Option<(fujimod_emulator_cpu::code::CodeTracker, Arc<AtomicU32>)>,
+        window: Option<(fujimod_emulator_cpu::code::CodeTracker, Arc<InterruptPins>)>,
     },
     Mprofile {
         owner_accounting: bool,
@@ -417,6 +417,7 @@ enum Message {
         id: u64,
         request: Run,
         mprofile_batch: bool,
+        turn: Option<RunTurn>,
     },
     CallbackResponse {
         id: u64,
@@ -564,6 +565,7 @@ enum Operation {
     SetExecutionPolicy(ExecutionPolicy),
     CheckpointBackings,
     SetGuestClock(Clock),
+    SetFastCounters(Option<FastCounters>),
     ReadRegister(Register, usize),
     WriteRegister(Register, Vec<u8>),
     Coprocessor(arm::Coprocessor, Option<u64>),
@@ -619,6 +621,7 @@ enum WorkerRpcCounter {
     SetExecutionPolicy,
     CheckpointBackings,
     SetGuestClock,
+    SetFastCounters,
     ReadRegister,
     WriteRegister,
     Coprocessor,
@@ -661,6 +664,7 @@ impl WorkerRpcCounter {
         Self::SetExecutionPolicy,
         Self::CheckpointBackings,
         Self::SetGuestClock,
+        Self::SetFastCounters,
         Self::ReadRegister,
         Self::WriteRegister,
         Self::Coprocessor,
@@ -702,6 +706,7 @@ impl WorkerRpcCounter {
             Self::SetExecutionPolicy => "worker_rpc_set_execution_policy",
             Self::CheckpointBackings => "worker_rpc_checkpoint_backings",
             Self::SetGuestClock => "worker_rpc_set_guest_clock",
+            Self::SetFastCounters => "worker_rpc_set_fast_counters",
             Self::ReadRegister => "worker_rpc_read_register",
             Self::WriteRegister => "worker_rpc_write_register",
             Self::Coprocessor => "worker_rpc_coprocessor",
@@ -746,6 +751,7 @@ impl Operation {
             Self::SetExecutionPolicy(_) => WorkerRpcCounter::SetExecutionPolicy,
             Self::CheckpointBackings => WorkerRpcCounter::CheckpointBackings,
             Self::SetGuestClock(_) => WorkerRpcCounter::SetGuestClock,
+            Self::SetFastCounters(_) => WorkerRpcCounter::SetFastCounters,
             Self::ReadRegister(_, _) => WorkerRpcCounter::ReadRegister,
             Self::WriteRegister(_, _) => WorkerRpcCounter::WriteRegister,
             Self::Coprocessor(_, _) => WorkerRpcCounter::Coprocessor,
@@ -1286,7 +1292,7 @@ fn serve(
             Message::Request { operation, reply } => {
                 let _ = reply.send(dispatch(&context, &engine, operation));
             }
-            Message::Run { id, request, mprofile_batch } => {
+            Message::Run { id, request, mprofile_batch, turn } => {
                 context.callback_error.borrow_mut().take();
                 let mut result = if mprofile_batch {
                     cpu.run_mprofile_batch(request, &mut |observation| {
@@ -1298,6 +1304,8 @@ fn serve(
                             _ => Err("M-profile worker observer disconnected".into()),
                         }
                     })
+                } else if let (Some(turn), Engine::Aprofile(cpu)) = (turn, &engine) {
+                    cpu.run_turn(request, turn)
                 } else {
                     engine.run(request)
                 };
@@ -1361,6 +1369,10 @@ fn dispatch(context: &WorkerLoop, engine: &Engine, operation: Operation) -> Resu
         Operation::SetGuestClock(clock) => {
             cpu.set_guest_clock(clock)?;
             context.clock.set(Some(clock));
+            Value::Unit
+        }
+        Operation::SetFastCounters(counters) => {
+            cpu.set_fast_counters(counters)?;
             Value::Unit
         }
         Operation::ReadRegister(register, bytes) => {
@@ -1861,7 +1873,7 @@ impl CpuWorker {
         result.unwrap_or(CallbackResult::Error)
     }
 
-    fn start(&self, request: Run, observer: Option<MProfileBatchCallback>) -> Result<RunToken, ExecutionError> {
+    fn start(&self, request: Run, observer: Option<MProfileBatchCallback>, turn: Option<RunTurn>) -> Result<RunToken, ExecutionError> {
         if self.running.get() {
             return Err(ExecutionError::Backend(
                 "nested Unicorn worker execution is refused".into(),
@@ -1878,7 +1890,7 @@ impl CpuWorker {
         self.pending_callback.borrow_mut().take();
         self.run_result.borrow_mut().take();
         self.mprofile_batch.set(observer);
-        if self.commands.send(Message::Run { id, request, mprofile_batch: observer.is_some() }).is_err() {
+        if self.commands.send(Message::Run { id, request, mprofile_batch: observer.is_some(), turn }).is_err() {
             self.mprofile_batch.set(None);
             return Err(ExecutionError::Backend(
                 "Unicorn CPU worker disconnected".into(),
@@ -2096,6 +2108,12 @@ impl Cpu for CpuWorker {
     fn set_guest_clock(&self, clock: Clock) -> Result<(), String> {
         self.unit(Operation::SetGuestClock(clock))
     }
+    fn set_fast_counters(&self, counters: Option<FastCounters>) -> Result<(), String> {
+        if self.pending_interrupts.is_some() {
+            self.unit(Operation::SetFastCounters(counters))?;
+        }
+        Ok(())
+    }
     fn read_register(&self, register: Register, out: &mut [u8]) -> Result<usize, String> {
         let pc_width = if self.model == Model::ArmV8A { 8 } else { 4 };
         if matches!(register, Register::Pc | arm::PC)
@@ -2279,7 +2297,13 @@ impl Cpu for CpuWorker {
         self.unit(Operation::RevalidateCode)
     }
     fn start_run(&self, request: Run) -> Result<RunToken, ExecutionError> {
-        self.start(request, None)
+        self.start(request, None, None)
+    }
+    fn start_turn(&self, request: Run, turn: RunTurn) -> Result<RunToken, ExecutionError> {
+        if self.pending_interrupts.is_none() {
+            return Err("instruction credit requires a windowed AArch64 worker".into());
+        }
+        self.start(request, None, Some(turn))
     }
     unsafe fn start_mprofile_batch(
         &self,
@@ -2289,7 +2313,7 @@ impl Cpu for CpuWorker {
         if !self.external_mprofile {
             return Err("worker does not support M-profile batches".into());
         }
-        self.start(request, Some(callback))
+        self.start(request, Some(callback), None)
     }
     fn run_mprofile_batch(
         &self,
@@ -2488,9 +2512,12 @@ impl Cpu for CpuWorker {
             _ => Err("Unicorn CPU worker returned unexpected identity".into()),
         }
     }
+    fn interrupt_pins(&self) -> Option<Arc<InterruptPins>> {
+        self.pending_interrupts.clone()
+    }
     fn set_interrupt(&self, line: Interrupt, asserted: bool) -> Result<(), String> {
         if let Some(pending) = &self.pending_interrupts {
-            aprofile::set_interrupt_level(pending, line, asserted);
+            pending.set(line, asserted);
             Ok(())
         } else {
             self.unit(Operation::SetInterrupt(line, asserted))
@@ -3045,6 +3072,46 @@ mod tests {
         assert_eq!(read_scalar(&cpu, Register::X(3)), Some(0x1234));
         assert_eq!(read_scalar(&cpu, Register::X(4)), Some(0x5678));
         assert_eq!(cpu.callback_events.get(), 1);
+    }
+
+    #[test]
+    fn window_counter_reads_use_the_retired_guest_clock_without_owner_exits() {
+        let cpu = spawn_window_aprofile(
+            1 << 20,
+            SharedMemory::default(),
+            code::CodeTracker::default(),
+        ).unwrap();
+        cpu.set_execution_policy(ExecutionPolicy::Interactive).unwrap();
+        cpu.set_fast_counters(Some(FastCounters {
+            counter_hz: 10,
+            ticks_per_second: 10,
+            pmu_hz: 100,
+            pmu_control: 0,
+            pmu_enabled: false,
+            pmu_offset: 0,
+            pmu_anchor: 0,
+        })).unwrap();
+        cpu.set_guest_clock(Clock {
+            now: 120,
+            phase: 0,
+            ratio: timeline::Ratio::new(1, 1).unwrap(),
+        }).unwrap();
+        cpu.map_zeroed(0x1000, 4096, 7).unwrap();
+        cpu.write_register(Register::Pstate, &0x3c5u64.to_le_bytes()).unwrap();
+        let mrs = |register: u32, target: u32| 0xd520_0000u32 | register << 5 | target;
+        write_words(&cpu, 0x1000, &[mrs(0xdf00, 0), mrs(0xdf01, 1), mrs(0xdf02, 2)]);
+        let exit = cpu.run(Run {
+            begin: 0x1000,
+            until: None,
+            instructions: Some(3),
+            watchdog_us: 0,
+        }).unwrap();
+        assert!(matches!(exit, Exit::Stopped));
+        assert_eq!(cpu.instruction_progress(), Some(3));
+        assert_eq!(read_scalar(&cpu, Register::Pc), Some(0x100c));
+        assert_eq!(read_scalar(&cpu, Register::X(0)), Some(10));
+        assert_eq!(read_scalar(&cpu, Register::X(1)), Some(121));
+        assert_eq!(read_scalar(&cpu, Register::X(2)), Some(122));
     }
 
     #[test]

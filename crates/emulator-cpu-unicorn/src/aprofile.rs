@@ -47,7 +47,9 @@ struct Execution {
     record: NonNull<BlockAccounting>,
     policy: Cell<ExecutionPolicy>,
     pause_requested: Option<Arc<AtomicU32>>,
+    turn: RefCell<Option<RunTurn>>,
     clock: Cell<Option<Clock>>,
+    fast_counters: Cell<Option<FastCounters>>,
     loop_mode: Cell<loops::LoopMode>,
     loop_window: Cell<bool>,
     prove_loops: Cell<bool>,
@@ -70,7 +72,7 @@ struct Execution {
     at_instruction: Cell<bool>,
     stopped: Cell<bool>,
     irq: Cell<bool>,
-    pending_interrupts: Option<Arc<AtomicU32>>,
+    pending_interrupts: Option<Arc<InterruptPins>>,
     fiq: Cell<bool>,
     // Stop before the first block entered across an EL3 boundary, and
     // whether the current run started at EL3.
@@ -116,18 +118,6 @@ impl EntryTrace {
         self.entries.push_back(address);
     }
 }
-pub(crate) fn set_interrupt_level(pending: &AtomicU32, line: Interrupt, asserted: bool) {
-    let mask = match line {
-        Interrupt::Irq => 1,
-        Interrupt::Fiq => 2,
-    };
-    if asserted {
-        pending.fetch_or(mask, Ordering::Release);
-    } else {
-        pending.fetch_and(!mask, Ordering::Release);
-    }
-}
-
 pub struct Core {
     execution: Rc<Execution>,
 }
@@ -141,7 +131,7 @@ impl Core {
         cpu: RawCore,
         memory: Memory,
         pause_requested: Arc<AtomicU32>,
-        pending_interrupts: Option<Arc<AtomicU32>>,
+        pending_interrupts: Option<Arc<InterruptPins>>,
     ) -> Result<Self, String> {
         Self::with_pause(cpu, memory, Some(pause_requested), pending_interrupts)
     }
@@ -159,7 +149,7 @@ impl Core {
         cpu: RawCore,
         memory: Memory,
         pause_requested: Option<Arc<AtomicU32>>,
-        pending_interrupts: Option<Arc<AtomicU32>>,
+        pending_interrupts: Option<Arc<InterruptPins>>,
     ) -> Result<Self, String> {
         let a32 = cpu.model() == Model::CortexA7;
         if !(a32 || cpu.model() == Model::ArmV8A) || !cpu.features().translation_filter {
@@ -186,7 +176,9 @@ impl Core {
             record,
             policy: Cell::new(ExecutionPolicy::Exact),
             pause_requested,
+            turn: RefCell::new(None),
             clock: Cell::new(None),
+            fast_counters: Cell::new(None),
             // AArch64 loop proofs are off until an owner asks for them: on
             // xt5-431 to REC their candidate observation cost 8% of the run
             // (39.5 s against 36.5 s for two guest seconds) and fast-forwarded
@@ -307,6 +299,13 @@ impl Core {
     /// and hooks go through this processor.
     pub fn raw(&self) -> &RawCore {
         &self.execution.cpu
+    }
+
+    pub(crate) fn run_turn(&self, request: Run, turn: RunTurn) -> Result<Exit, ExecutionError> {
+        self.execution.turn.replace(Some(turn));
+        let result = self.run(request);
+        self.execution.turn.borrow_mut().take();
+        result
     }
     fn owner_option(
         &self,
@@ -916,6 +915,7 @@ impl Execution {
         Ok(Translation {
             instruction,
             observe_block: wide_exact
+                || self.pending_interrupts.is_some()
                 || (coarse && !matches!(instruction, InstructionDisposition::Execute))
                 || !self.index.borrow().blocks.at(address).is_empty(),
         })
@@ -998,6 +998,29 @@ impl Execution {
             self.reset();
             return self.cpu.stop();
         }
+        if let Some(turn) = self.turn.borrow().as_ref() {
+            let retired = self.count.get();
+            turn.publish(retired);
+            let mut spin = 0;
+            loop {
+                let available = turn.credit(retired);
+                if available != 0 {
+                    room = room.min(available);
+                    break;
+                }
+                if self.pause_requested.as_ref().is_some_and(|stop| stop.load(Ordering::Acquire) != 0) {
+                    self.stopped.set(true);
+                    self.reset();
+                    return self.cpu.stop();
+                }
+                if spin == 64 {
+                    std::thread::yield_now();
+                    spin = 0;
+                }
+                spin += 1;
+                std::hint::spin_loop();
+            }
+        }
         // The translation filter and the 4-byte span ring cover ARM state
         // only. Thumb code runs one instruction per block: the block is
         // retranslated to a single instruction, which is debited on entry and
@@ -1071,7 +1094,7 @@ impl Execution {
             let mut bytes = [0; 4];
             self.cpu.read_virtual(address, Access::Fetch, &mut bytes)?;
             let word = u32::from_le_bytes(bytes);
-            if self.framework(word) {
+            if self.framework(word) && !self.read_fast_counter(word)? {
                 self.count.set(self.count.get() - 1);
                 self.exit.set(Some(word));
                 self.cpu.stop()?;
@@ -1092,16 +1115,36 @@ impl Execution {
         self.reset();
         Ok(())
     }
+    fn read_fast_counter(&self, word: u32) -> Result<bool, String> {
+        let (Some(counters), Some(clock)) = (self.fast_counters.get(), self.clock.get()) else {
+            return Ok(false);
+        };
+        if self.policy.get() != ExecutionPolicy::Interactive || word & 0xfff0_0000 != 0xd530_0000 {
+            return Ok(false);
+        }
+        let register = ((word >> 5) & 0xffff) as u16;
+        if !matches!(register, 0xdf00..=0xdf02 | 0xdce8) || self.scalar(Register::Pstate)? & 12 == 0 {
+            return Ok(false);
+        }
+        let now = clock.after(self.count.get() - 1)?.now;
+        let value = match register {
+            0xdf00 => counters.counter_hz,
+            0xdf01 | 0xdf02 => architectural_counter_count(now, counters.counter_hz, counters.ticks_per_second)?,
+            _ => counters.pmu_raw(now)? as u64,
+        };
+        let target = (word & 31) as u8;
+        if target != 31 {
+            self.cpu.write_register(Register::X(target), &value.to_le_bytes())?;
+        }
+        Ok(true)
+    }
     fn at_el3(&self) -> Result<bool, String> {
         Ok((self.scalar(Register::Pstate)? >> 2) & 3 == 3)
     }
     fn interrupt_levels(&self) -> (bool, bool) {
         self.pending_interrupts.as_ref().map_or_else(
             || (self.irq.get(), self.fiq.get()),
-            |pins| {
-                let bits = pins.load(Ordering::Acquire);
-                (bits & 1 != 0, bits & 2 != 0)
-            },
+            |pins| pins.levels(),
         )
     }
     fn deliver_interrupt(&self) -> Result<bool, String> {
@@ -1118,6 +1161,9 @@ impl Execution {
             return Ok(entered);
         }
         let (irq, fiq) = self.interrupt_levels();
+        if self.pending_interrupts.is_some() && !irq && !fiq {
+            return Ok(false);
+        }
         arm64::enter_interrupt(&*self.cpu, irq, fiq)
     }
     fn count_entry(&self, add: impl FnOnce(&mut armv7a::Entries)) {
