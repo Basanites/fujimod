@@ -3989,7 +3989,8 @@ impl State {
             Some(scalar(cpu, Register::X(rt))?)
         };
         let write = if read { None } else { Some(value.unwrap_or(0)) };
-        let tick = self.window_tick(core)?.unwrap_or(self.timeline.now());
+        let window_tick = self.window_tick(core)?;
+        let tick = window_tick.unwrap_or(self.timeline.now());
         let value = if r == 0xc230
             || r == 0xe64d
             || r == 0xf665
@@ -4010,10 +4011,17 @@ impl State {
         } else if let Some(p) = self.aprofile[core].as_mut() {
             let result = p.access(r, tick, write)?
                 .or(p.implementation_access(&mut self.implementation_cluster, r, write)?);
-            if self.parallel.as_ref().is_some_and(|epoch| epoch.fixed_end.is_some())
-                && write.is_some() && matches!(r, 0xdce0..=0xdce8 | 0xdcf0)
-            {
-                cpu.set_fast_counters(Some(p.fast_counters()))?;
+            if window_tick.is_some() && write.is_some() {
+                match r {
+                    0xdce0..=0xdce8 | 0xdcf0 => cpu.set_fast_counters(Some(p.fast_counters()))?,
+                    0xdf10..=0xdf12 | 0xdf18..=0xdf1a => {
+                        let interrupts = self.interrupts.as_mut().ok_or("architectural timer has no interrupt controller")?;
+                        for (line, level) in p.outputs(tick)? {
+                            interrupts.gic.set_ppi(core, line as usize, level)?;
+                        }
+                    }
+                    _ => (),
+                }
             }
             result
         } else {
@@ -4035,9 +4043,14 @@ impl State {
                 0
             }
         };
-        if self.window_tick(core)?.is_none() {
-            self.refresh_processors()?;
+        if window_tick.is_some() {
+            if read && rt != 31 {
+                cpu.write_register(Register::X(rt), &value.to_le_bytes())?;
+            }
+            let next = scalar(cpu, Register::Pc)?.wrapping_add(4);
+            return cpu.write_register(Register::Pc, &next.to_le_bytes());
         }
+        self.refresh_processors()?;
         if read && rt != 31 {
             set(cpu, Register::X(rt), value)?;
         }

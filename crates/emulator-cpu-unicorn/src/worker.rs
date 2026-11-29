@@ -72,6 +72,7 @@ pub struct CpuWorker {
     stopped_pc: Cell<Option<u64>>,
     stopped_pstate: Cell<Option<u64>>,
     loop_window: Cell<Option<bool>>,
+    next_clock: Cell<Option<Clock>>,
     pending_callback: RefCell<
         Option<(
             u64,
@@ -394,6 +395,7 @@ fn spawn_engine(
                 stopped_pc: Cell::new(None),
                 stopped_pstate: Cell::new(None),
                 loop_window: Cell::new(Some(false)),
+                next_clock: Cell::new(None),
                 pending_callback: RefCell::new(None),
                 run_result: RefCell::new(None),
                 callback_depth: Cell::new(0),
@@ -417,6 +419,7 @@ enum Message {
         id: u64,
         request: Run,
         mode: RunMode,
+        clock: Option<Clock>,
     },
     CallbackResponse {
         id: u64,
@@ -1298,9 +1301,14 @@ fn serve(
             Message::Request { operation, reply } => {
                 let _ = reply.send(dispatch(&context, &engine, operation));
             }
-            Message::Run { id, request, mode } => {
+            Message::Run { id, request, mode, clock } => {
                 context.callback_error.borrow_mut().take();
-                let mut result = match mode {
+                let prepare_clock = clock.map_or(Ok(()), |clock| {
+                    cpu.set_guest_clock(clock)?;
+                    context.clock.set(Some(clock));
+                    Ok(())
+                });
+                let mut result = prepare_clock.map_err(ExecutionError::Backend).and_then(|()| match mode {
                     RunMode::MProfileOwner => cpu.run_mprofile_batch(request, &mut |observation| {
                         if context.pause_requested.load(Ordering::Acquire) != 0 {
                             return Ok(MProfileAction::Stop);
@@ -1316,7 +1324,7 @@ fn serve(
                         _ => Err("bounded execution requires A-profile".into()),
                     },
                     RunMode::Plain => engine.run(request),
-                };
+                });
                 if let Some(error) = context.callback_error.borrow_mut().take() {
                     result = Err(ExecutionError::Backend(error));
                 }
@@ -1898,7 +1906,7 @@ impl CpuWorker {
         self.pending_callback.borrow_mut().take();
         self.run_result.borrow_mut().take();
         self.mprofile_batch.set(observer);
-        if self.commands.send(Message::Run { id, request, mode }).is_err() {
+        if self.commands.send(Message::Run { id, request, mode, clock: self.next_clock.take() }).is_err() {
             self.mprofile_batch.set(None);
             return Err(ExecutionError::Backend(
                 "Unicorn CPU worker disconnected".into(),
@@ -2114,6 +2122,13 @@ impl Cpu for CpuWorker {
         self.features
     }
     fn set_guest_clock(&self, clock: Clock) -> Result<(), String> {
+        if (self.pending_interrupts.is_some() || self.external_mprofile && self.features.guest_clock)
+            && !self.running.get()
+        {
+            clock.after(0)?;
+            self.next_clock.set(Some(clock));
+            return Ok(());
+        }
         self.unit(Operation::SetGuestClock(clock))
     }
     fn set_fast_counters(&self, counters: Option<FastCounters>) -> Result<(), String> {

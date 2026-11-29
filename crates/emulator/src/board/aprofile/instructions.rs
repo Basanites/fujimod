@@ -83,7 +83,9 @@ impl State {
                     | (rt << 5)
                     | u64::from(read);
                 self.system_register(cpu, core, syndrome)?;
-                cpu.stop()?;
+                if self.window_tick(core)?.is_none() {
+                    cpu.stop()?;
+                }
             }
             return Ok(false);
         }
@@ -96,7 +98,9 @@ impl State {
         };
         set(cpu, Register::Pc, pc.wrapping_add(4))?;
         self.hint(core, hint);
-        cpu.stop()?;
+        if self.window_tick(core)?.is_none() {
+            cpu.stop()?;
+        }
         Ok(false)
     }
 }
