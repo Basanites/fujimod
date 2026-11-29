@@ -2501,6 +2501,8 @@ dependencies = [
  "fujimod-emulator-cpu",
  "fujimod-emulator-cpu-unicorn",
  "fujimod-workspace-hack",
+ "postcard",
+ "serde",
 ]
 
 [[package]]

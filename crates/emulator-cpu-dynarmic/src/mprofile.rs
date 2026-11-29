@@ -453,7 +453,7 @@ impl Core {
             if let Some(exit) = self.thumb_exit() {
                 return Ok(exit);
             }
-            self.shared.flush_changed_code(false);
+            self.shared.flush_changed_code(false, 0);
             if !single_entry {
                 self.shared.thumb_stack_rejected.set(false);
                 self.shared.batching.set(true);
