@@ -1,7 +1,7 @@
 //! The M-profile controller and its processor run on the same host thread.
 use super::{Entry, Profile, window_hint};
 use fujimod_emulator_cpu::{
-    Cpu, ExecutionError, Exit, Hint, LocalMProfile, MProfileAction, MProfileObservation, Run,
+    Cpu, ExecutionError, Exit, Hint, LocalMProfile, MProfileAction, MProfileObservation, Register, Run,
     arm::thumb,
 };
 use std::{
@@ -94,12 +94,26 @@ impl LocalMProfile for WindowProfile {
     fn run(
         &self,
         cpu: &dyn Cpu,
-        request: Run,
+        mut request: Run,
         paused: &dyn Fn() -> bool,
     ) -> Result<Exit, ExecutionError> {
-        let profile = self
+        if paused() {
+            return Ok(Exit::Stopped);
+        }
+        let mut profile = self
             .recover()
             .ok_or("missing windowed M-profile controller")?;
+        let entry = (|| -> Result<(), String> {
+            self.inputs.apply(&mut profile);
+            if profile.take_pending(cpu, request.begin & !1, false)? {
+                request.begin = u64::from(super::get(cpu, Register::Pc)?) | 1;
+            }
+            Ok(())
+        })();
+        if let Err(error) = entry {
+            self.lend(profile);
+            return Err(error.into());
+        }
         ACTIVE.with(|active| {
             assert!(
                 active

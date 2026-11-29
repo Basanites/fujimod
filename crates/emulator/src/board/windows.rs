@@ -235,6 +235,10 @@ impl Board {
                     )?;
                     state.mprofile[cx.core].as_mut().unwrap().reset(cx.cpu)?;
                 }
+                #[cfg(not(target_os = "emscripten"))]
+                if cx.local.is_some() {
+                    continue;
+                }
                 let pc = scalar(cx.cpu, Register::Pc)?;
                 if state.mprofile[cx.core]
                     .as_mut()
@@ -728,15 +732,25 @@ mod tests {
             .write_physical(11 * 4, &0x201u32.to_le_bytes())
             .unwrap();
         board
+            .write_physical(16 * 4, &0x211u32.to_le_bytes())
+            .unwrap();
+        board
             .write_physical(0x200, &0x4770u16.to_le_bytes())
             .unwrap(); // bx lr
+        let handler: Vec<u8> = [0x4b01u16, 0x2255, 0x601a, 0x4770, 0x0240, 0x0000]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect(); // ldr r3,=0x240; movs r2,#0x55; str r2,[r3]; bx lr
+        board.write_physical(0x210, &handler).unwrap();
         let code: Vec<u8> = [
             0x2101u16, // movs r1, #1
-            0x4802,    // ldr r0, [pc, #8]
+            0x4803,    // ldr r0, [pc, #12]
             0x6001,    // str r1, [r0]
             0x6802,    // ldr r2, [r0]
             0xdf00,    // svc #0
             0xbf30,    // wfi
+            0xbf30,    // wfi after the external interrupt returns
+            0xe7fd,    // b back to the second wfi if woken again
             0xe100, 0xe000, // NVIC_ISER0
         ]
         .into_iter()
@@ -754,5 +768,15 @@ mod tests {
         assert_eq!(board.instruction_counts(), [7]);
         assert_eq!(*board.mmio_callback_counts.borrow(), [0]);
         assert!(board.state.borrow().waiting[0]);
+        let write_requests = |board: &Board| {
+            board.exit_counters().remove(0).unwrap()["worker_rpc_write_memory"]
+        };
+        let before = write_requests(&board);
+        board.raise_irq(0, 0).unwrap();
+        board.run_until(200, 8).unwrap();
+        let mut stored = [0; 4];
+        board.read_physical(0x240, &mut stored).unwrap();
+        assert_eq!(u32::from_le_bytes(stored), 0x55);
+        assert_eq!(write_requests(&board), before, "interrupt stacking ran on the owner");
     }
 }
