@@ -150,3 +150,52 @@ impl Drop for Backing {
         }
     }
 }
+
+/// Load bytes from the live backing shared by native CPU workers. Aligned
+/// scalar transfers retain their width; split transfers never load or write
+/// bytes outside the requested range.
+///
+/// # Safety
+/// The pointer must cover the given initialized, ordinary RAM range. The
+/// backing must remain mapped and all participating CPUs must use coherent
+/// host RAM accesses. Multi-access snapshots still require a board barrier.
+pub unsafe fn read_shared(pointer: *mut u8, out: &mut [u8]) {
+    use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::Relaxed};
+    macro_rules! load {
+        ($ty:ty) => {{
+            let value = unsafe { <$ty>::from_ptr(pointer.cast()).load(Relaxed) };
+            out.copy_from_slice(&value.to_ne_bytes());
+        }};
+    }
+    match out.len() {
+        8 if pointer.addr().is_multiple_of(8) => load!(AtomicU64),
+        4 if pointer.addr().is_multiple_of(4) => load!(AtomicU32),
+        2 if pointer.addr().is_multiple_of(2) => load!(AtomicU16),
+        _ => for (index, byte) in out.iter_mut().enumerate() {
+            *byte = unsafe { AtomicU8::from_ptr(pointer.add(index)).load(Relaxed) };
+        },
+    }
+}
+
+/// Write a guest transfer directly to its shared backing.
+///
+/// # Safety
+/// The pointer must cover writable RAM and satisfy the same lifetime and
+/// access requirements as [read_shared].
+pub unsafe fn write_shared(pointer: *mut u8, bytes: &[u8]) {
+    use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::Relaxed};
+    macro_rules! store {
+        ($atomic:ty, $value:ty) => {{
+            let value = <$value>::from_ne_bytes(bytes.try_into().unwrap());
+            unsafe { <$atomic>::from_ptr(pointer.cast()).store(value, Relaxed) };
+        }};
+    }
+    match bytes.len() {
+        8 if pointer.addr().is_multiple_of(8) => store!(AtomicU64, u64),
+        4 if pointer.addr().is_multiple_of(4) => store!(AtomicU32, u32),
+        2 if pointer.addr().is_multiple_of(2) => store!(AtomicU16, u16),
+        _ => for (index, &byte) in bytes.iter().enumerate() {
+            unsafe { AtomicU8::from_ptr(pointer.add(index)).store(byte, Relaxed) };
+        },
+    }
+}

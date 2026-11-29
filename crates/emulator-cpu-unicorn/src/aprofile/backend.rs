@@ -64,7 +64,7 @@ impl Cpu for Core {
     fn reports_exclusive_writes(&self) -> bool {
         // The engine watches reservation pages installed by AArch64 loads.
         // A companion can also reserve RAM without installing these watches.
-        false
+        self.execution.pending_interrupts.is_some()
     }
     fn set_execution_policy(&self, policy: ExecutionPolicy) -> Result<(), String> {
         let e = &self.execution;
@@ -347,7 +347,8 @@ impl Cpu for Core {
         loop {
             // The engine installs the start PC itself. Seed it early only
             // when an interrupt might read it before any guest execution.
-            if e.irq.get() || e.fiq.get() {
+            let (irq, fiq) = e.interrupt_levels();
+            if irq || fiq {
                 e.cpu.write_register(Register::Pc, &begin.to_le_bytes())?;
                 if e.deliver_interrupt()? {
                     return Ok(Exit::Stopped);
@@ -461,6 +462,10 @@ impl Cpu for Core {
     }
     fn set_interrupt(&self, line: Interrupt, asserted: bool) -> Result<(), String> {
         let e = &self.execution;
+        if let Some(pending) = &e.pending_interrupts {
+            set_interrupt_level(pending, line, asserted);
+            return Ok(());
+        }
         let pin = match line {
             Interrupt::Irq => &e.irq,
             Interrupt::Fiq => &e.fiq,
@@ -512,10 +517,11 @@ impl Cpu for Core {
                     .map_err(|_| "exclusive monitors poisoned")
             })
             .transpose()?;
+        let (irq, fiq) = e.interrupt_levels();
         Ok(Box::new(Saved {
             raw: e.cpu.snapshot(previous)?,
-            irq: e.irq.get(),
-            fiq: e.fiq.get(),
+            irq,
+            fiq,
             reservation,
         }))
     }
@@ -540,6 +546,9 @@ impl Cpu for Core {
         }
         e.irq.set(s.irq);
         e.fiq.set(s.fiq);
+        if let Some(pending) = &e.pending_interrupts {
+            pending.store(u32::from(s.irq) | (u32::from(s.fiq) << 1), Ordering::Release);
+        }
         e.count.set(0);
         e.reset();
         Ok(())

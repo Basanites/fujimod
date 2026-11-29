@@ -237,6 +237,11 @@ struct CoreShared {
     thumb_observe_stores: Cell<bool>,
     thumb_stack_rejected: Cell<bool>,
     thumb_fast_reads: RefCell<HashMap<u64, Vec<FastMmioRead>>>,
+    parallel_ram: Cell<bool>,
+    parallel_domain: RefCell<Option<exclusive::Shared>>,
+    physical_bases: RefCell<BTreeMap<u64, u64>>,
+    guest_clock: Cell<Option<Clock>>,
+    batch_entries: Cell<u64>,
     thumb_cpacr: Cell<u32>,
     thumb_stepping: Cell<bool>,
     exclusive: RefCell<Option<BoardExclusive>>,
@@ -308,7 +313,37 @@ impl CoreShared {
         Ok(())
     }
 
+    unsafe fn load_ram(&self, pointer: *mut u8, out: &mut [u8]) {
+        if self.parallel_ram.get() {
+            unsafe { memory::read_shared(pointer, out) };
+        } else {
+            unsafe { std::ptr::copy_nonoverlapping(pointer, out.as_mut_ptr(), out.len()) };
+        }
+    }
+
+    unsafe fn store_ram(&self, pointer: *mut u8, bytes: &[u8], tracked: bool) {
+        if self.parallel_ram.get() {
+            unsafe { memory::write_shared(pointer, bytes) };
+            self.code_tracker.note_possible_write(pointer, bytes.len());
+        } else {
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len()) };
+            if tracked {
+                unsafe { self.code_tracker.note_write(pointer, bytes.len()) };
+            }
+        }
+    }
+
     fn note_guest_store(&self, physical: u64, size: usize) {
+        if let Some(domain) = self.parallel_domain.borrow().as_ref() {
+            let canonical = self.physical_bases.borrow().range(..=physical).next_back()
+                .map_or(physical, |(guest, base)| base + physical - guest);
+            let result = domain.lock().map_err(|_| "exclusive monitors poisoned".to_string())
+                .and_then(|mut monitor| monitor.written(Some((canonical, size))));
+            if let Err(error) = result {
+                self.fail(Fault::WriteProtected, error);
+            }
+            return;
+        }
         if !self.observe_exclusive_stores.get() {
             return;
         }
@@ -703,13 +738,10 @@ impl CoreShared {
                 i64::from_le_bytes(value),
             );
             if output.is_some() {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(piece.as_ptr(), pointer, count);
-                    self.code_tracker.note_write(pointer, count);
-                }
+                unsafe { self.store_ram(pointer, piece, true) };
                 self.note_guest_store(physical, count);
             } else {
-                unsafe { std::ptr::copy_nonoverlapping(pointer, piece.as_mut_ptr(), count) };
+                unsafe { self.load_ram(pointer, piece) };
             }
         }
         u64::from_le_bytes(bytes)
@@ -758,7 +790,8 @@ impl CoreShared {
         if permissions & 1 == 0 || unsafe { ptr.as_ptr().add(offset + within) } != pointer {
             return;
         }
-        let write_allowed = !self.thumb_observe_stores.get()
+        let write_allowed = !self.parallel_ram.get()
+            && !self.thumb_observe_stores.get()
             && !self.code_tracker.watched(pointer)
             && permissions & 2 != 0
             && (access == Access::Write
@@ -1090,24 +1123,21 @@ impl CoreShared {
                 && let Some((page, mapping)) = self.native_page(address, size, access)
             {
                 match mapping {
-                    NativeAccess::Ram(pointer, _)
+                    NativeAccess::Ram(pointer, physical)
                         if output.is_none() || !self.code_tracker.overlaps(pointer, size) =>
                     {
                         if cfg!(target_arch = "aarch64") {
                             self.install_inline_page(address, pointer, access);
                         }
                         if let Some(value) = output {
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    value.to_le_bytes().as_ptr(),
-                                    pointer,
-                                    size,
-                                )
-                            };
+                            unsafe { self.store_ram(pointer, &value.to_le_bytes()[..size], false) };
+                            if self.parallel_ram.get() {
+                                self.note_guest_store(physical, size);
+                            }
                             return 0;
                         }
                         let mut value = [0; 8];
-                        unsafe { std::ptr::copy_nonoverlapping(pointer, value.as_mut_ptr(), size) };
+                        unsafe { self.load_ram(pointer, &mut value[..size]) };
                         return u64::from_le_bytes(value);
                     }
                     NativeAccess::Mmio(prepared) if output.is_none() => {
@@ -1118,7 +1148,10 @@ impl CoreShared {
                             if let Some(value) = reads[first..]
                                 .iter()
                                 .take_while(|read| read.register_offset == prepared.offset)
-                                .find_map(|read| read.read_at(prepared.offset, size as u32, None))
+                                .find_map(|read| read.read_at(prepared.offset, size as u32,
+                                    self.guest_clock.get().and_then(|clock| {
+                                        clock.after(self.batch_entries.get().saturating_add(elapsed?)).ok()
+                                    }).map(|clock| clock.now)))
                             {
                                 return value;
                             }
@@ -1271,19 +1304,14 @@ impl CoreShared {
             (Mapping::Backing { ptr, .. }, None) => {
                 let mut bytes = [0; 8];
                 unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        ptr.as_ptr().add(offset),
-                        bytes.as_mut_ptr(),
-                        size,
-                    )
+                    self.load_ram(ptr.as_ptr().add(offset), &mut bytes[..size]);
                 };
                 u64::from_le_bytes(bytes)
             }
             (Mapping::Backing { ptr, .. }, Some(value)) => {
                 unsafe {
                     let pointer = ptr.as_ptr().add(offset);
-                    std::ptr::copy_nonoverlapping(value.to_le_bytes().as_ptr(), pointer, size);
-                    self.code_tracker.note_write(pointer, size);
+                    self.store_ram(pointer, &value.to_le_bytes()[..size], true);
                 }
                 self.note_guest_store(physical, size);
                 0
@@ -1337,6 +1365,12 @@ impl Core {
         self.shared.unreported_writes.set(self.model == Model::CortexM4);
     }
 
+    /// Use the live backing while Unicorn peers can execute concurrent stores.
+    pub fn enable_parallel_ram(&self, domain: exclusive::Shared) {
+        self.shared.parallel_ram.set(true);
+        self.shared.parallel_domain.replace(Some(domain));
+    }
+
     pub fn new_with_code_tracker(model: Model, code_tracker: CodeTracker) -> Result<Self, String> {
         if !matches!(model, Model::CortexA7 | Model::CortexM4) {
             return Err("Dynarmic requires a Cortex-A7 or Cortex-M4 processor".into());
@@ -1347,6 +1381,11 @@ impl Core {
             thumb_observe_stores: Cell::new(false),
             thumb_stack_rejected: Cell::new(false),
             thumb_fast_reads: RefCell::default(),
+            parallel_ram: Cell::new(false),
+            parallel_domain: RefCell::default(),
+            physical_bases: RefCell::default(),
+            guest_clock: Cell::new(None),
+            batch_entries: Cell::new(0),
             thumb_cpacr: Cell::new(0),
             thumb_stepping: Cell::new(false),
             exclusive: RefCell::new(None),
@@ -1718,14 +1757,24 @@ impl Cpu for Core {
             .map(|context| context.monitors.clone())
     }
 
+    fn reports_exclusive_writes(&self) -> bool {
+        self.shared.parallel_ram.get()
+    }
+
     fn features(&self) -> Features {
         Features {
             architectural_exits: true,
             instruction_limit: true,
             instruction_progress: true,
             tighten_instruction_limit: true,
+            guest_clock: self.shared.parallel_ram.get(),
             ..Default::default()
         }
+    }
+
+    fn set_guest_clock(&self, clock: Clock) -> Result<(), String> {
+        self.shared.guest_clock.set(Some(clock));
+        Ok(())
     }
 
     fn supports_projected_device_reads(&self) -> bool {
@@ -1938,9 +1987,8 @@ impl Cpu for Core {
                     if offset + bytes.len() <= *m_bytes {
                         unsafe {
                             let pointer = ptr.as_ptr().add(offset);
-                            std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len());
+                            self.shared.store_ram(pointer, bytes, true);
                             ffi::dynarmic_invalidate_cache(self.inst, address as u32, bytes.len());
-                            self.shared.code_tracker.note_write(pointer, bytes.len());
                         }
                         return Ok(());
                     }
@@ -2010,6 +2058,21 @@ impl Cpu for Core {
         Ok(())
     }
 
+    unsafe fn map_physical(
+        &self,
+        address: u64,
+        physical: u64,
+        bytes: usize,
+        permissions: u32,
+        backing: NonNull<u8>,
+    ) -> Result<(), String> {
+        unsafe { self.map_backing(address, bytes, permissions, backing)? };
+        if self.shared.parallel_ram.get() {
+            self.shared.physical_bases.borrow_mut().insert(address, physical);
+        }
+        Ok(())
+    }
+
     fn map_zeroed(&self, address: u64, bytes: usize, permissions: u32) -> Result<(), String> {
         let backing = Backing::aligned_zeros(bytes, 4096)?;
         let ptr = NonNull::new(backing.as_ptr()).ok_or("null Dynarmic RAM backing")?;
@@ -2020,6 +2083,21 @@ impl Cpu for Core {
 
     unsafe fn map_mmio(&self, address: u64, bytes: usize, callbacks: Mmio) -> Result<(), String> {
         self.install_mmio(address, bytes, callbacks, None)
+    }
+
+    unsafe fn map_mmio_fast(
+        &self,
+        address: u64,
+        bytes: usize,
+        callbacks: Mmio,
+        mut fast_reads: Vec<FastMmioRead>,
+    ) -> Result<(), String> {
+        self.install_mmio(address, bytes, callbacks, None)?;
+        fast_reads.sort_by_key(|read| read.register_offset);
+        if self.model == Model::CortexM4 && !fast_reads.is_empty() {
+            self.shared.thumb_fast_reads.borrow_mut().insert(address, fast_reads);
+        }
+        Ok(())
     }
 
     unsafe fn map_mmio_projected(
@@ -2050,6 +2128,7 @@ impl Cpu for Core {
         }
         self.shared.mapping_changed();
         self.shared.mappings.borrow_mut().remove(&address);
+        self.shared.physical_bases.borrow_mut().remove(&address);
         self.shared.thumb_fast_reads.borrow_mut().remove(&address);
         self.owned.borrow_mut().remove(&address);
         self.invalidate_code(Some((address, address + bytes as u64)))?;

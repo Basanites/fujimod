@@ -5,17 +5,27 @@ use std::ffi::c_void;
 
 pub(super) struct CodeTracking {
     tracker: CodeTracker,
+    concurrent: bool,
     seen_watches: Cell<u64>,
     invalidations: RefCell<Invalidations>,
 }
 
 impl Core {
     /// Add this engine to the board's code tracker.
-    pub fn with_code_tracker(mut self, tracker: CodeTracker) -> Result<Self, String> {
+    pub fn with_code_tracker(self, tracker: CodeTracker) -> Result<Self, String> {
+        self.install_code_tracker(tracker, false)
+    }
+
+    pub(crate) fn with_parallel_code_tracker(self, tracker: CodeTracker) -> Result<Self, String> {
+        self.install_code_tracker(tracker, true)
+    }
+
+    fn install_code_tracker(mut self, tracker: CodeTracker, concurrent: bool) -> Result<Self, String> {
         let mut tracking = Box::new(CodeTracking {
             seen_watches: Cell::new(tracker.watch_revision()),
             invalidations: RefCell::new(tracker.subscribe()),
             tracker,
+            concurrent,
         });
         self.check(unsafe {
             ffi::uc_embedder_set_code_tracking(
@@ -83,7 +93,7 @@ unsafe extern "C" fn translated(data: *mut c_void, backing: *const u8, size: usi
 
 unsafe extern "C" fn store(data: *mut c_void, backing: *const u8, size: usize, completed: bool) {
     let tracking = unsafe { &*data.cast::<CodeTracking>() };
-    if completed {
+    if completed && !tracking.concurrent {
         unsafe { tracking.tracker.note_write(backing, size) };
     } else {
         tracking.tracker.note_possible_write(backing, size);

@@ -48,7 +48,9 @@ pub struct CpuWorker {
     owner_accounting: bool,
     mprofile_batch: Cell<Option<MProfileBatchCallback>>,
     external_mprofile: bool,
+    reports_worker_writes: bool,
     board_exclusives: bool,
+    pending_interrupts: Option<Arc<AtomicU32>>,
     execution_policy: Cell<ExecutionPolicy>,
     features: Features,
     thumb_accounting: Option<NonNull<ThumbBlockAccounting>>,
@@ -154,7 +156,7 @@ pub fn spawn_aprofile(
     memory: SharedMemory,
 ) -> Result<CpuWorker, String> {
     spawn_engine(
-        EngineConfig::Aprofile { board_exclusives: false },
+        EngineConfig::Aprofile { board_exclusives: false, window: None },
         translation_cache_size_bytes,
         memory,
     )
@@ -165,8 +167,23 @@ pub fn spawn_board_aprofile(
     memory: SharedMemory,
 ) -> Result<CpuWorker, String> {
     spawn_engine(
-        EngineConfig::Aprofile { board_exclusives: true },
+        EngineConfig::Aprofile { board_exclusives: true, window: None },
         translation_cache_size_bytes,
+        memory,
+    )
+}
+
+pub fn spawn_window_aprofile(
+    cache_bytes: u32,
+    memory: SharedMemory,
+    tracker: fujimod_emulator_cpu::code::CodeTracker,
+) -> Result<CpuWorker, String> {
+    spawn_engine(
+        EngineConfig::Aprofile {
+            board_exclusives: true,
+            window: Some((tracker, Arc::new(AtomicU32::new(0)))),
+        },
+        cache_bytes,
         memory,
     )
 }
@@ -205,6 +222,7 @@ enum EngineConfig {
     Armv7a,
     Aprofile {
         board_exclusives: bool,
+        window: Option<(fujimod_emulator_cpu::code::CodeTracker, Arc<AtomicU32>)>,
     },
     Mprofile {
         owner_accounting: bool,
@@ -269,6 +287,7 @@ impl Engine {
 }
 
 struct Ready {
+    reports_worker_writes: bool,
     identity: Identity,
     features: Features,
     pause_requested: Arc<AtomicU32>,
@@ -297,10 +316,14 @@ fn spawn_engine(
     let board_exclusives = matches!(
         config,
         EngineConfig::Aprofile {
-            board_exclusives: true
+            board_exclusives: true, ..
         }
     );
     let external_mprofile = matches!(config, EngineConfig::MprofileBackend(_));
+    let pending_interrupts = match &config {
+        EngineConfig::Aprofile { window: Some((_, pins)), .. } => Some(pins.clone()),
+        _ => None,
+    };
     let worker_memory = memory.clone();
     let (commands, command_rx) = mpsc::channel();
     let (event_tx, events) = mpsc::channel();
@@ -347,7 +370,9 @@ fn spawn_engine(
                 owner_accounting,
                 mprofile_batch: Cell::new(None),
                 external_mprofile,
+                reports_worker_writes: ready.reports_worker_writes,
                 board_exclusives,
+                pending_interrupts,
                 execution_policy: Cell::new(ExecutionPolicy::Exact),
                 features,
                 memory,
@@ -1146,15 +1171,21 @@ fn serve(
                     memory: memory.processor(),
                 },
             )?),
-            EngineConfig::Aprofile { board_exclusives } => {
+            EngineConfig::Aprofile { board_exclusives, window } => {
+                let (raw, pins) = if let Some((tracker, pins)) = window {
+                    (raw.with_parallel_code_tracker(tracker)?, Some(pins))
+                } else {
+                    (raw, None)
+                };
+                let concurrent = pins.is_some();
                 let cpu = aprofile::Core::new_parallel_worker(
                     raw,
                     memory.processor(),
                     context.pause_requested.clone(),
+                    pins,
                 )?;
                 Engine::Aprofile(if board_exclusives {
-                    // Keep the current worker scheduler's native CAS behavior.
-                    cpu.with_board_exclusives(false)?
+                    cpu.with_board_exclusives(concurrent)?
                 } else {
                     cpu
                 })
@@ -1195,6 +1226,7 @@ fn serve(
     let cpu = engine.cpu();
     if ready
         .send(Ok(Ready {
+            reports_worker_writes: cpu.reports_exclusive_writes(),
             identity: cpu.identity(),
             features: cpu.features(),
             pause_requested: context.pause_requested.clone(),
@@ -1991,7 +2023,7 @@ impl Cpu for CpuWorker {
             .then(|| self.memory.exclusive_domain())
     }
     fn reports_exclusive_writes(&self) -> bool {
-        self.model == Model::CortexR5F
+        self.model == Model::CortexR5F || self.pending_interrupts.is_some() || self.reports_worker_writes
     }
     fn model(&self) -> Model {
         self.model
@@ -2401,7 +2433,12 @@ impl Cpu for CpuWorker {
         }
     }
     fn set_interrupt(&self, line: Interrupt, asserted: bool) -> Result<(), String> {
-        self.unit(Operation::SetInterrupt(line, asserted))
+        if let Some(pending) = &self.pending_interrupts {
+            aprofile::set_interrupt_level(pending, line, asserted);
+            Ok(())
+        } else {
+            self.unit(Operation::SetInterrupt(line, asserted))
+        }
     }
     fn snapshot(&self, previous: Option<&dyn Snapshot>) -> Result<Box<dyn Snapshot>, String> {
         let previous = previous
@@ -2891,6 +2928,75 @@ mod tests {
             .flat_map(|word| word.to_le_bytes())
             .collect::<Vec<_>>();
         cpu.write_memory(address, &bytes).unwrap();
+    }
+
+    #[test]
+    fn four_a53_threads_keep_their_own_flags_in_shared_ram() {
+        flag_rendezvous(false);
+    }
+
+    #[test]
+    fn four_a53_threads_can_store_exclusive_flags_on_watched_ram() {
+        flag_rendezvous(true);
+    }
+
+    fn flag_rendezvous(exclusive: bool) {
+        const CODE: u64 = 0x1000;
+        const PHYSICAL: u64 = 0x8000;
+        const DONE: u64 = CODE + 0x50;
+        let mut instructions = [
+            0xb900_0022, // str w2, [x1] (this core's flag)
+            0xd50b_7e21, // dc civac, x1
+            0xd503_3b9f, // dsb ish
+            0xb940_0023, 0x6b02_007f, 0x54ff_ffc1, // wait for own flag to equal w2
+            0x2940_1404, 0x6b02_009f, 0x54ff_ffc3, // wait for peer flags >= w2
+            0x6b02_00bf, 0x54ff_ff83,
+            0x2941_1404, 0x6b02_009f, 0x54ff_ff23,
+            0x6b02_00bf, 0x54ff_fee3,
+            0x7103_205f, 0x5400_0060, // finish after 200 rounds
+            0x1100_0442, 0x17ff_ffed, // increment w2 and repeat
+            0x1400_0000,
+        ];
+        if exclusive {
+            // ldaxr w6, [x1]; stxr w7, w2, [x1]; cbnz w7, start.
+            instructions[..3].copy_from_slice(&[0x885f_fc26, 0x8807_7c22, 0x35ff_ffc7]);
+        }
+        let ram = Backing::aligned_zeros(4096, 4096).unwrap();
+        let code = Backing::aligned_zeros(4096, 4096).unwrap();
+        let tracker = fujimod_emulator_cpu::code::CodeTracker::default();
+        // Force stores on this backing through the native code-tracking path.
+        tracker.watch_bytes(unsafe { ram.as_ptr().add(64) }, &[0; 4]);
+        let memory = SharedMemory::default();
+        let cpus: Vec<_> = (0..4).map(|core| {
+            let cpu = spawn_window_aprofile(1 << 20, memory.clone(), tracker.clone()).unwrap();
+            let alias = PHYSICAL + core * 4096;
+            unsafe {
+                cpu.map_physical(alias, PHYSICAL, 4096, 7, NonNull::new(ram.as_ptr()).unwrap()).unwrap();
+            }
+            unsafe {
+                cpu.map_physical(CODE, CODE, 4096, 7, NonNull::new(code.as_ptr()).unwrap()).unwrap();
+            }
+            if core == 0 {
+                write_words(&cpu, CODE, &instructions);
+            }
+            cpu.write_register(Register::X(0), &alias.to_le_bytes()).unwrap();
+            cpu.write_register(Register::X(1), &(alias + core * 4).to_le_bytes()).unwrap();
+            cpu.write_register(Register::X(2), &1u64.to_le_bytes()).unwrap();
+            cpu.set_execution_policy(ExecutionPolicy::Interactive).unwrap();
+            cpu
+        }).collect();
+        let tokens: Vec<_> = cpus.iter().map(|cpu| cpu.start_run(Run {
+            begin: CODE, until: Some(DONE), watchdog_us: 0, instructions: Some(2_000_000),
+        }).unwrap()).collect();
+        for (core, (cpu, token)) in cpus.iter().zip(tokens).enumerate() {
+            poll_to_completion(cpu, token).unwrap();
+            let mut pc = [0; 8];
+            cpu.read_register(Register::Pc, &mut pc).unwrap();
+            assert_eq!(u64::from_le_bytes(pc), DONE, "core {core} did not finish the rendezvous");
+        }
+        let mut flags = [0; 16];
+        cpus[0].read_memory(PHYSICAL, &mut flags).unwrap();
+        assert_eq!(flags, [200u32.to_le_bytes(); 4].concat().as_slice());
     }
 
     fn one_step(cpu: &CpuWorker, begin: u64) -> Result<Exit, ExecutionError> {

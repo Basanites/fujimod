@@ -214,6 +214,7 @@ impl Core {
         // Native execution checks the Thumb state and EXC_RETURN after a
         // branch. BX need not stop at the board before it runs.
         if (thumb::mprofile_observed(first) && first & 0xff87 != 0x4700)
+            || first == 0xbf40 && shared.parallel_ram.get()
             || thumb::mprofile_unmasks(first)
             || matches!(first, 0xb400..=0xb5ff | 0xbc00..=0xbdff | 0xc000..=0xcfff
                 | 0xe800..=0xe9ff | 0xec00..=0xedff)
@@ -455,6 +456,7 @@ impl Core {
                 self.shared.thumb_stack_rejected.set(false);
                 self.shared.batching.set(true);
                 let mut executed = 0;
+                self.shared.batch_entries.set(self.last_progress.get());
                 let native_budget = remaining().min(i64::MAX as u64);
                 let status = unsafe { ffi::dynarmic_run(self.inst, native_budget, &mut executed) };
                 self.shared.batching.set(false);
@@ -488,7 +490,7 @@ impl Core {
 
             let pc = self.reg(15);
             let first = self.thumb_halfword(pc)?;
-            if thumb::mprofile_observed(first)
+            if (thumb::mprofile_observed(first) || first == 0xbf40 && self.shared.parallel_ram.get())
                 && first != 0xf3ef
                 && first & 0xff87 != 0x4700
                 && let Some(observe) = observe.as_mut()

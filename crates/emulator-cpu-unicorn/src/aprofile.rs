@@ -70,6 +70,7 @@ struct Execution {
     at_instruction: Cell<bool>,
     stopped: Cell<bool>,
     irq: Cell<bool>,
+    pending_interrupts: Option<Arc<AtomicU32>>,
     fiq: Cell<bool>,
     // Stop before the first block entered across an EL3 boundary, and
     // whether the current run started at EL3.
@@ -115,12 +116,24 @@ impl EntryTrace {
         self.entries.push_back(address);
     }
 }
+pub(crate) fn set_interrupt_level(pending: &AtomicU32, line: Interrupt, asserted: bool) {
+    let mask = match line {
+        Interrupt::Irq => 1,
+        Interrupt::Fiq => 2,
+    };
+    if asserted {
+        pending.fetch_or(mask, Ordering::Release);
+    } else {
+        pending.fetch_and(!mask, Ordering::Release);
+    }
+}
+
 pub struct Core {
     execution: Rc<Execution>,
 }
 impl Core {
     pub fn new(cpu: RawCore, memory: Memory) -> Result<Self, String> {
-        Self::with_pause(cpu, memory, None)
+        Self::with_pause(cpu, memory, None, None)
     }
 
     #[cfg(not(target_os = "emscripten"))]
@@ -128,8 +141,9 @@ impl Core {
         cpu: RawCore,
         memory: Memory,
         pause_requested: Arc<AtomicU32>,
+        pending_interrupts: Option<Arc<AtomicU32>>,
     ) -> Result<Self, String> {
-        Self::with_pause(cpu, memory, Some(pause_requested))
+        Self::with_pause(cpu, memory, Some(pause_requested), pending_interrupts)
     }
 
     #[cfg(not(target_os = "emscripten"))]
@@ -145,6 +159,7 @@ impl Core {
         cpu: RawCore,
         memory: Memory,
         pause_requested: Option<Arc<AtomicU32>>,
+        pending_interrupts: Option<Arc<AtomicU32>>,
     ) -> Result<Self, String> {
         let a32 = cpu.model() == Model::CortexA7;
         if !(a32 || cpu.model() == Model::ArmV8A) || !cpu.features().translation_filter {
@@ -200,6 +215,7 @@ impl Core {
             at_instruction: Cell::new(false),
             stopped: Cell::new(false),
             irq: Cell::new(false),
+            pending_interrupts,
             fiq: Cell::new(false),
             el3_transitions: Cell::new(false),
             run_at_el3: Cell::new(false),
@@ -264,7 +280,7 @@ impl Core {
                 callback: written,
                 data,
             })?;
-            e.cpu.hook_watched(hook, true)?;
+            e.cpu.hook_watched(hook, e.pending_interrupts.is_none())?;
             // The translation filter above watches every page this
             // processor translates, and the shared memory watches it in
             // every alias and peer. Stores to other pages can then keep the
@@ -1069,6 +1085,15 @@ impl Execution {
     fn at_el3(&self) -> Result<bool, String> {
         Ok((self.scalar(Register::Pstate)? >> 2) & 3 == 3)
     }
+    fn interrupt_levels(&self) -> (bool, bool) {
+        self.pending_interrupts.as_ref().map_or_else(
+            || (self.irq.get(), self.fiq.get()),
+            |pins| {
+                let bits = pins.load(Ordering::Acquire);
+                (bits & 1 != 0, bits & 2 != 0)
+            },
+        )
+    }
     fn deliver_interrupt(&self) -> Result<bool, String> {
         if self.a32 {
             if self.owner_interrupts.get() {
@@ -1082,7 +1107,8 @@ impl Execution {
             }
             return Ok(entered);
         }
-        arm64::enter_interrupt(&*self.cpu, self.irq.get(), self.fiq.get())
+        let (irq, fiq) = self.interrupt_levels();
+        arm64::enter_interrupt(&*self.cpu, irq, fiq)
     }
     fn count_entry(&self, add: impl FnOnce(&mut armv7a::Entries)) {
         let mut entries = self.entries.get();
@@ -1244,7 +1270,10 @@ unsafe fn written(access: Access, address: u64, size: i32, value: i64, data: *mu
     let e = unsafe { &*data.cast::<Execution>() };
     e.guarded(|| {
         store_histogram::count(e.id.get(), address);
-        if e.pause_requested.is_some() && e.policy.get() == ExecutionPolicy::Interactive {
+        if e.pause_requested.is_some()
+            && e.pending_interrupts.is_none()
+            && e.policy.get() == ExecutionPolicy::Interactive
+        {
             let observers = e.index.borrow().synchronization.clone();
             for (_, hook) in observers {
                 if let Hook::Synchronization { callback, data } = hook {
