@@ -1,3 +1,4 @@
+import { fluidKitPageAt, fluidKitRoot } from './docs/fluid-kit-pages';
 import { focalComponents } from './docs/sdk-data';
 import { isManualPath } from './docs/manual-routes';
 import { textPagePath, textPages } from './text/routes';
@@ -116,6 +117,13 @@ export function pageMetadata(path: string) {
     return {
       title: 'Custom Settings Editor · FujiMod',
       description: 'The on-camera film editor, running live.',
+      canonical: siteOrigin + normalized,
+    };
+  const fluidKitPage = fluidKitPageAt(normalized);
+  if (fluidKitPage || normalized === fluidKitRoot)
+    return {
+      title: fluidKitPage ? `${fluidKitPage.title} · Fluid Kit · Fujimod` : 'Fluid Kit · Fujimod',
+      description: 'Interactive examples and API references for the FocalUI port of Fluid Kit.',
       canonical: siteOrigin + normalized,
     };
   if (normalized === '/docs/sdk/focal/')

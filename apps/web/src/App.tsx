@@ -68,7 +68,7 @@ export default function App() {
                 : path === '/features/custom-settings-editor/' ||
                     path === '/features/custom-settings-editor'
                   ? CustomSettingsEditorFeature
-                  : path.startsWith('/docs/fluid-kit/')
+                  : path === '/docs/fluid-kit' || path.startsWith('/docs/fluid-kit/')
                     ? FluidKitCompare
                     : path.startsWith('/docs/sdk/')
                       ? SdkDocs
