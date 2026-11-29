@@ -582,6 +582,9 @@ pub type MProfileExitObserver<'a> = dyn FnMut(Exit) -> Result<Option<Exit>, Exec
 
 /// An architectural controller executing with its CPU's thread-local handle.
 pub trait LocalMProfile: Send + Sync {
+    fn is_sole_processor(&self) -> bool {
+        false
+    }
     fn run(&self, cpu: &dyn Cpu, request: Run, paused: &dyn Fn() -> bool) -> Result<Exit, ExecutionError>;
 }
 
@@ -965,6 +968,11 @@ pub trait Cpu {
     fn features(&self) -> Features;
     fn set_guest_clock(&self, _clock: Clock) -> Result<(), String> {
         Err("backend does not consume a guest-clock anchor".into())
+    }
+    /// Set before a window run. A sole processor has no concurrently
+    /// executing RAM peers until it next returns to its owner.
+    fn set_window_sole_processor(&self, _sole: bool) -> Result<(), String> {
+        Ok(())
     }
     fn supports_projected_device_reads(&self) -> bool {
         false

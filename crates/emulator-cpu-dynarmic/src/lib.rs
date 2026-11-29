@@ -19,6 +19,7 @@ use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 enum Mapping {
@@ -238,6 +239,7 @@ struct CoreShared {
     thumb_stack_rejected: Cell<bool>,
     thumb_fast_reads: RefCell<HashMap<u64, Vec<FastMmioRead>>>,
     parallel_ram: Cell<bool>,
+    sole_window_write_pages: RefCell<Option<Arc<BTreeSet<u64>>>>,
     parallel_domain: RefCell<Option<exclusive::Shared>>,
     physical_bases: RefCell<BTreeMap<u64, u64>>,
     guest_clock: Cell<Option<Clock>>,
@@ -341,8 +343,7 @@ impl CoreShared {
 
     fn note_guest_store(&self, physical: u64, size: usize) {
         if let Some(domain) = self.parallel_domain.borrow().as_ref() {
-            let canonical = self.physical_bases.borrow().range(..=physical).next_back()
-                .map_or(physical, |(guest, base)| base + physical - guest);
+            let canonical = self.canonical_address(physical);
             let result = domain.lock().map_err(|_| "exclusive monitors poisoned".to_string())
                 .and_then(|mut monitor| monitor.written(Some((canonical, size))));
             if let Err(error) = result {
@@ -365,6 +366,11 @@ impl CoreShared {
         if let Err(error) = result {
             self.fail(Fault::WriteProtected, error);
         }
+    }
+
+    fn canonical_address(&self, physical: u64) -> u64 {
+        self.physical_bases.borrow().range(..=physical).next_back()
+            .map_or(physical, |(guest, base)| base + physical - guest)
     }
 
     fn observe_memory(&self, access: Access, addr: u32, size: i32, value: i64) {
@@ -794,7 +800,15 @@ impl CoreShared {
         if permissions & 1 == 0 || unsafe { ptr.as_ptr().add(offset + within) } != pointer {
             return;
         }
-        let write_allowed = !self.parallel_ram.get()
+        // A sole window can use native stores on a data page. The owner
+        // cannot admit another processor or add reservation watches while
+        // this run is live. Local code watches clear the entry on discovery.
+        let window_allows_write = !self.parallel_ram.get()
+            || self.sole_window_write_pages.borrow().as_ref().is_some_and(|pages| {
+                let canonical = self.canonical_address(physical);
+                !pages.contains(&(canonical & !(exclusive::WRITE_WATCH_PAGE - 1)))
+            });
+        let write_allowed = window_allows_write
             && !self.thumb_observe_stores.get()
             && !self.code_tracker.watched(pointer)
             && permissions & 2 != 0
@@ -1384,6 +1398,7 @@ impl Core {
             thumb_stack_rejected: Cell::new(false),
             thumb_fast_reads: RefCell::default(),
             parallel_ram: Cell::new(false),
+            sole_window_write_pages: RefCell::default(),
             parallel_domain: RefCell::default(),
             physical_bases: RefCell::default(),
             guest_clock: Cell::new(None),
@@ -1776,6 +1791,27 @@ impl Cpu for Core {
 
     fn set_guest_clock(&self, clock: Clock) -> Result<(), String> {
         self.shared.guest_clock.set(Some(clock));
+        Ok(())
+    }
+
+    fn set_window_sole_processor(&self, sole: bool) -> Result<(), String> {
+        let mut cached = self.shared.sole_window_write_pages.borrow_mut();
+        let next = if sole
+            && let Some(domain) = self.shared.parallel_domain.borrow().as_ref()
+        {
+            domain.lock().map_err(|_| "exclusive monitors poisoned")?.window_write_pages()
+        } else {
+            None
+        };
+        let same = match (&*cached, &next) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.shared.clear_inline_pages();
+            *cached = next;
+        }
         Ok(())
     }
 
@@ -2585,6 +2621,48 @@ impl Cpu for Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn a_sole_thumb_window_disables_native_stores_when_an_alias_is_armed() {
+        const CODE: u64 = 0x1000;
+        const DATA: u64 = 0x2000;
+        const PHYSICAL: u64 = 0x9000;
+        let backing = Backing::aligned_zeros(4096, 4096).unwrap();
+        let pointer = NonNull::new(backing.as_ptr()).unwrap();
+        let domain = exclusive::Shared::default();
+        let peer = domain.lock().unwrap().register(64).unwrap();
+        let cpu = Core::new(Model::CortexM4).unwrap();
+        cpu.enable_parallel_ram(domain.clone());
+        cpu.map_zeroed(CODE, 4096, 7).unwrap();
+        unsafe { cpu.map_physical(DATA, PHYSICAL, 4096, 3, pointer).unwrap() };
+        cpu.write_memory(CODE, &[0x08, 0x60, 0x30, 0xbf]).unwrap(); // STR R0,[R1]; WFI
+        cpu.write_register(arm::CORE[1], &(DATA as u32).to_le_bytes()).unwrap();
+        let run = || {
+            cpu.run_mprofile_batch(
+                Run { begin: CODE | 1, until: None, watchdog_us: 0, instructions: Some(1) },
+                &mut |_| Ok(MProfileAction::Execute),
+            ).unwrap();
+        };
+        domain.lock().unwrap().begin_write_watch_window();
+        cpu.set_window_sole_processor(true).unwrap();
+        run();
+        assert_eq!(cpu.shared.inline_page(DATA as u32), pointer.as_ptr());
+        {
+            let mut domain = domain.lock().unwrap();
+            domain.load(peer, PHYSICAL, 4);
+            assert!(domain.reservation(peer).is_none());
+            domain.end_write_watch_window();
+            assert_eq!(domain.begin_write_watch_window(), BTreeSet::from([PHYSICAL]));
+            domain.load(peer, PHYSICAL, 4);
+            assert!(domain.reservation(peer).is_some());
+        }
+        cpu.set_window_sole_processor(true).unwrap();
+        assert!(cpu.shared.inline_page(DATA as u32).is_null());
+        run();
+        assert_eq!(cpu.shared.inline_page(DATA as u32).addr() & 1, 1);
+        assert!(!domain.lock().unwrap().store(peer, PHYSICAL, 4));
+    }
 
     #[test]
     fn thumb_revalidation_covers_both_pages_of_an_instruction_and_their_aliases() {

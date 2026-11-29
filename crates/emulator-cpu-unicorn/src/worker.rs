@@ -1343,11 +1343,17 @@ fn serve(
                 after_window = clock.is_some()
                     && (windowed_aprofile || matches!(mode, RunMode::MProfileLocal(_)));
                 context.callback_error.borrow_mut().take();
-                let prepare_clock = clock.map_or(Ok(()), |clock| {
-                    cpu.set_guest_clock(clock)?;
-                    context.clock.set(Some(clock));
+                let prepare_clock = (|| {
+                    if cpu.model() == Model::CortexM4 && cpu.features().guest_clock {
+                        let sole = matches!(&mode, RunMode::MProfileLocal(controller) if controller.is_sole_processor());
+                        cpu.set_window_sole_processor(sole)?;
+                    }
+                    if let Some(clock) = clock {
+                        cpu.set_guest_clock(clock)?;
+                        context.clock.set(Some(clock));
+                    }
                     Ok(())
-                });
+                })();
                 let mut result = prepare_clock.map_err(ExecutionError::Backend).and_then(|()| match mode {
                     RunMode::MProfileOwner => cpu.run_mprofile_batch(request, &mut |observation| {
                         if context.pause_requested.load(Ordering::Acquire) != 0 {

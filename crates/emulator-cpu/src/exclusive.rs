@@ -42,7 +42,7 @@ pub struct Monitors {
 #[derive(Clone, Default)]
 struct WindowWrites {
     active: bool,
-    armed: BTreeSet<u64>,
+    armed: Arc<BTreeSet<u64>>,
     requested: BTreeSet<u64>,
 }
 
@@ -203,13 +203,21 @@ impl Monitors {
             self.window_writes.requires_watch(reservation.address, reservation.size);
         }
         let requested = std::mem::take(&mut self.window_writes.requested);
-        self.window_writes.armed.extend(&requested);
+        if !requested.is_empty() {
+            Arc::make_mut(&mut self.window_writes.armed).extend(&requested);
+        }
         self.window_writes.active = true;
         requested
     }
 
     pub fn end_write_watch_window(&mut self) {
         self.window_writes.active = false;
+    }
+
+    /// A reservation can be established only on these pages while this
+    /// processor window is active. New requests take effect at its barrier.
+    pub fn window_write_pages(&self) -> Option<Arc<BTreeSet<u64>>> {
+        self.window_writes.active.then(|| self.window_writes.armed.clone())
     }
     fn bump_reservations(&mut self) {
         self.reservations = self.reservations.wrapping_add(1);

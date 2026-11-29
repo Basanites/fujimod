@@ -71,13 +71,15 @@ impl Inputs {
 pub(in crate::board) struct WindowProfile {
     profile: Mutex<Option<Profile>>,
     inputs: Arc<Inputs>,
+    sole_processor: bool,
 }
 
 impl WindowProfile {
-    pub(in crate::board) fn new(inputs: Arc<Inputs>) -> Self {
+    pub(in crate::board) fn new(inputs: Arc<Inputs>, sole_processor: bool) -> Self {
         Self {
             profile: Mutex::new(None),
             inputs,
+            sole_processor,
         }
     }
 
@@ -91,6 +93,10 @@ impl WindowProfile {
 }
 
 impl LocalMProfile for WindowProfile {
+    fn is_sole_processor(&self) -> bool {
+        self.sole_processor
+    }
+
     fn run(
         &self,
         cpu: &dyn Cpu,
