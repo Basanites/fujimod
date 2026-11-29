@@ -41,7 +41,7 @@ impl Hasher for IntegerHasher {
 pub(crate) type HashMap<K, V> = StdMap<K, V, BuildHasherDefault<IntegerHasher>>;
 type HashSet<K> = StdSet<K, BuildHasherDefault<IntegerHasher>>;
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy)]
@@ -133,6 +133,7 @@ struct State {
     pages: HashMap<usize, Page>,
     watches: HashMap<usize, Vec<u64>>,
     invalidations: Vec<Invalidation>,
+    invalidation_owners: Vec<Arc<AtomicBool>>,
     active: HashSet<usize>,
     run_policies: HashMap<usize, (ExecutionPolicy, bool)>,
     parked: HashMap<usize, usize>,
@@ -144,9 +145,6 @@ struct State {
 #[derive(Clone)]
 pub struct SharedMemory {
     state: Arc<Mutex<State>>,
-    /// `invalidations.len()`, republished whenever the state lock is released,
-    /// so the per-block check for pending invalidations takes no lock.
-    pending: Arc<std::sync::atomic::AtomicUsize>,
     // A processor may cache that a data page has no translated code until
     // the next backing page receives a translation.
     code_pages: Arc<AtomicU64>,
@@ -157,7 +155,6 @@ impl Default for SharedMemory {
     fn default() -> Self {
         Self {
             state: Arc::new(Mutex::new(State::default())),
-            pending: Arc::default(),
             code_pages: Arc::default(),
             monitors: Arc::new(Mutex::new(exclusive::Monitors::default())),
             data_lines: Arc::default(),
@@ -197,6 +194,7 @@ impl SharedMemory {
 struct Local {
     cores: RefCell<HashMap<usize, Weak<dyn CodeOwner>>>,
     active: Cell<Option<usize>>,
+    invalidations_pending: Arc<AtomicBool>,
     stores: [Cell<Option<StorePage>>; 8],
 }
 
@@ -238,30 +236,6 @@ impl Drop for RunReservation<'_> {
         self.memory.finish_run(self.core);
     }
 }
-/// The locked state; releasing it republishes the invalidation count.
-struct StateGuard<'a> {
-    guard: std::sync::MutexGuard<'a, State>,
-    pending: &'a std::sync::atomic::AtomicUsize,
-}
-impl std::ops::Deref for StateGuard<'_> {
-    type Target = State;
-    fn deref(&self) -> &State {
-        &self.guard
-    }
-}
-impl std::ops::DerefMut for StateGuard<'_> {
-    fn deref_mut(&mut self) -> &mut State {
-        &mut self.guard
-    }
-}
-impl Drop for StateGuard<'_> {
-    fn drop(&mut self) {
-        self.pending.store(
-            self.guard.invalidations.len(),
-            std::sync::atomic::Ordering::Release,
-        );
-    }
-}
 impl Default for Memory {
     fn default() -> Self {
         SharedMemory::default().processor()
@@ -272,15 +246,11 @@ impl Memory {
     pub fn shared(&self) -> SharedMemory {
         self.shared.clone()
     }
-    fn state(&self) -> StateGuard<'_> {
-        StateGuard {
-            guard: self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            pending: &self.shared.pending,
-        }
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
     pub(crate) fn require_stopped(&self) -> Result<(), String> {
         if !Self::quiescent(&self.state()) {
@@ -391,6 +361,7 @@ impl Memory {
         let mut s = self.state();
         let id = s.cores.len();
         s.cores.push(true);
+        s.invalidation_owners.push(self.local.invalidations_pending.clone());
         let capacity = s.cores.len().saturating_mul(s.pages.len());
         let len = s.invalidations.len();
         s.invalidations.reserve(capacity.saturating_sub(len));
@@ -488,7 +459,11 @@ impl Memory {
         s.invalidations
             .retain(|invalidation| invalidation.core != core);
         s.cores[core] = false;
-        self.local.cores.borrow_mut().remove(&core);
+        let mut local = self.local.cores.borrow_mut();
+        local.remove(&core);
+        if !s.invalidations.iter().any(|entry| local.contains_key(&entry.core)) {
+            self.local.invalidations_pending.store(false, Ordering::Release);
+        }
     }
     pub(crate) fn map(
         &self,
@@ -576,7 +551,12 @@ impl Memory {
         }
         queued
     }
-    fn invalidation_aliases(views: &[View], backing: usize, out: &mut Vec<Invalidation>) {
+    fn invalidation_aliases(
+        views: &[View],
+        backing: usize,
+        out: &mut Vec<Invalidation>,
+        owners: &[Arc<AtomicBool>],
+    ) {
         for v in views {
             let begin = backing.max(v.pointer);
             let end = (backing + 4096).min(v.pointer + v.bytes);
@@ -591,6 +571,9 @@ impl Memory {
             // translation made before its processor flushes.
             if !out.contains(&invalidation) {
                 out.push(invalidation);
+                if let Some(owner) = owners.get(v.core) {
+                    owner.store(true, Ordering::Release);
+                }
             }
         }
     }
@@ -809,6 +792,7 @@ impl Memory {
             bindings,
             pages,
             invalidations,
+            invalidation_owners,
             ..
         } = &mut *s;
         let mut changed = false;
@@ -821,7 +805,9 @@ impl Memory {
                     .map_err(|_| "exclusive monitors poisoned")?
                     .written(Some((physical, count)))?;
             }
-            changed |= Self::record_backing(views, pages, invalidations, pointer, count);
+            changed |= Self::record_backing(
+                views, pages, invalidations, invalidation_owners, pointer, count,
+            );
         }
         Ok(changed)
     }
@@ -845,12 +831,14 @@ impl Memory {
             views,
             pages,
             invalidations,
+            invalidation_owners,
             ..
         } = &mut *s;
         Ok(Self::record_backing(
             views,
             pages,
             invalidations,
+            invalidation_owners,
             pointer,
             bytes,
         ))
@@ -859,6 +847,7 @@ impl Memory {
         views: &[View],
         pages: &mut HashMap<usize, Page>,
         invalidations: &mut Vec<Invalidation>,
+        owners: &[Arc<AtomicBool>],
         pointer: usize,
         bytes: usize,
     ) -> bool {
@@ -879,24 +868,12 @@ impl Memory {
             }
             page.bits.fill(0);
             changed = true;
-            Self::invalidation_aliases(views, base, invalidations);
+            Self::invalidation_aliases(views, base, invalidations, owners);
         }
         changed
     }
     pub(crate) fn flush_pending(&self) -> bool {
-        if self
-            .shared
-            .pending
-            .load(std::sync::atomic::Ordering::Acquire)
-            == 0
-        {
-            return false;
-        }
-        let local = self.local.cores.borrow();
-        self.state()
-            .invalidations
-            .iter()
-            .any(|invalidation| local.contains_key(&invalidation.core))
+        self.local.invalidations_pending.load(Ordering::Acquire)
     }
     pub(crate) fn prepare_external_write(&self) -> Result<(), String> {
         let state = self.state();
@@ -935,13 +912,15 @@ impl Memory {
                     .invalidations
                     .iter()
                     .rposition(|invalidation| local.contains_key(&invalidation.core));
-                position.map(|position| {
+                if let Some(position) = position {
                     let invalidation = s.invalidations.swap_remove(position);
-                    (
-                        invalidation,
-                        local.get(&invalidation.core).and_then(Weak::upgrade),
-                    )
-                })
+                    Some((invalidation, local.get(&invalidation.core).and_then(Weak::upgrade)))
+                } else {
+                    // Unpublish under the queue lock so a peer enqueue cannot
+                    // have its notification cleared by this flush.
+                    self.local.invalidations_pending.store(false, Ordering::Release);
+                    None
+                }
             };
             let Some((invalidation, core)) = next else {
                 break;
@@ -1046,6 +1025,7 @@ mod tests {
 
         first.flush().unwrap();
         assert_eq!(*first_owner.invalidation_attempts.borrow(), [BACKING]);
+        assert!(!first.flush_pending());
         assert!(second.flush_pending());
         second.flush().unwrap();
         assert_eq!(*second_owner.invalidation_attempts.borrow(), [BACKING]);
