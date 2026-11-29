@@ -408,8 +408,8 @@ impl Cpu for Core {
                 return Ok(Exit::Stopped);
             }
             let exit = result?;
-            if let Some(word) = e.exit.take() {
-                return Ok(Exit::BeforeInstruction(word));
+            if let Some(exit) = e.exit.take() {
+                return Ok(exit);
             }
             let flush = e.memory.flush_pending();
             if flush {

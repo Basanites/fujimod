@@ -1,6 +1,6 @@
 //! Architectural boundaries for instruction-observed AArch64 backends.
 use crate::board::{State, scalar, set};
-use fujimod_emulator_cpu::{Access, Cpu, Hint, Register, arm};
+use fujimod_emulator_cpu::{Access, Cpu, Register, arm, arm64};
 use fujimod_emulator_devices::gic::ProcessorSecurity;
 
 fn system(encoding: u16) -> Register {
@@ -89,12 +89,8 @@ impl State {
             }
             return Ok(false);
         }
-        let hint = match word {
-            0xd503205f => Hint::WaitForEvent,
-            0xd503207f => Hint::WaitForInterrupt,
-            0xd503209f => Hint::SendEvent,
-            0xd50320bf => Hint::SendEventLocal,
-            _ => return Ok(false),
+        let Some(hint) = arm64::instruction_hint(word) else {
+            return Ok(false);
         };
         set(cpu, Register::Pc, pc.wrapping_add(4))?;
         self.hint(core, hint);

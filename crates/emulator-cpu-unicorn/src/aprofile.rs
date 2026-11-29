@@ -79,7 +79,7 @@ struct Execution {
     el3_transitions: Cell<bool>,
     run_at_el3: Cell<bool>,
     restart: Cell<Option<u64>>,
-    exit: Cell<Option<u32>>,
+    exit: Cell<Option<Exit>>,
     // ARMv7-A abort reported by the engine, entered after the run.
     exception: Cell<Option<arm::Exception>>,
     entries: Cell<armv7a::Entries>,
@@ -1098,9 +1098,16 @@ impl Execution {
             let mut bytes = [0; 4];
             self.cpu.read_virtual(address, Access::Fetch, &mut bytes)?;
             let word = u32::from_le_bytes(bytes);
-            if self.framework(word) && !self.read_fast_counter(word)? {
+            if self.pending_interrupts.is_some()
+                && self.policy.get() == ExecutionPolicy::Interactive
+                && let Some(hint) = arm64::instruction_hint(word)
+            {
+                self.cpu.write_register(Register::Pc, &address.wrapping_add(4).to_le_bytes())?;
+                self.exit.set(Some(Exit::Hint(hint)));
+                self.cpu.stop()?;
+            } else if self.framework(word) && !self.read_fast_counter(word)? {
                 self.count.set(self.count.get() - 1);
-                self.exit.set(Some(word));
+                self.exit.set(Some(Exit::BeforeInstruction(word)));
                 self.cpu.stop()?;
             } else if self.advance_proven_loop(address, word)? {
                 self.cpu.stop()?;
@@ -1110,7 +1117,7 @@ impl Execution {
             self.coherent_instruction(address)?;
         }
         if traced
-            && self.exit.get().is_none()
+            && matches!(self.exit.get(), None | Some(Exit::Hint(_)))
             && let Some(trace) = self.trace.borrow_mut().as_mut()
         {
             trace.push(address);

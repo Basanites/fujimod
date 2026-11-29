@@ -716,9 +716,21 @@ pub fn framework_instruction(word: u32) -> bool {
             || encoding == 0xf667
             || (r.op0 == 3 && r.op1 == 0 && r.crn == 12 && (8..=15).contains(&r.crm))
     } else {
-        matches!(word, 0xd503205f | 0xd503207f | 0xd503209f | 0xd50320bf)
+        instruction_hint(word).is_some()
     }
 }
+
+pub fn instruction_hint(word: u32) -> Option<super::Hint> {
+    use super::Hint;
+    Some(match word {
+        0xd503205f => Hint::WaitForEvent,
+        0xd503207f => Hint::WaitForInterrupt,
+        0xd503209f => Hint::SendEvent,
+        0xd50320bf => Hint::SendEventLocal,
+        _ => return None,
+    })
+}
+
 /// Route an asserted EL1 IRQ/FIQ at an instruction boundary. Entry consumes no
 /// instruction or virtual tick. Unsupported routing above EL1 refuses.
 pub fn enter_interrupt(cpu: &dyn super::Cpu, irq: bool, fiq: bool) -> Result<bool, String> {

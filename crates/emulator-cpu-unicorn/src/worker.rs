@@ -3198,6 +3198,35 @@ mod tests {
     }
 
     #[test]
+    fn window_worker_retires_a53_hints_before_reporting_them() {
+        let cpu = spawn_window_aprofile(1 << 20, SharedMemory::default(), code::CodeTracker::default())
+            .unwrap();
+        cpu.map_zeroed(0x1000, 4096, 7).unwrap();
+        let hints = [
+            (0xd503205f, Hint::WaitForEvent),
+            (0xd503207f, Hint::WaitForInterrupt),
+            (0xd503209f, Hint::SendEvent),
+            (0xd50320bf, Hint::SendEventLocal),
+        ];
+        for (i, (word, _)) in hints.iter().enumerate() {
+            write_words(&cpu, 0x1000 + 8 * i as u64, &[0xd503201f, *word]);
+        }
+        let run = |begin| cpu.run(Run { begin, until: None, watchdog_us: 0, instructions: Some(8) }).unwrap();
+        cpu.set_execution_policy(ExecutionPolicy::Exact).unwrap();
+        assert!(matches!(run(0x1000), Exit::BeforeInstruction(0xd503205f)));
+        assert_eq!(cpu.instruction_progress(), Some(1));
+        assert_eq!(read_scalar(&cpu, Register::Pc), Some(0x1004));
+
+        cpu.set_execution_policy(ExecutionPolicy::Interactive).unwrap();
+        for (i, (_, hint)) in hints.into_iter().enumerate() {
+            let begin = 0x1000 + 8 * i as u64;
+            assert!(matches!(run(begin), Exit::Hint(actual) if actual == hint));
+            assert_eq!(cpu.instruction_progress(), Some(2));
+            assert_eq!(read_scalar(&cpu, Register::Pc), Some(begin + 8));
+        }
+    }
+
+    #[test]
     fn window_fast_mmio_uses_clock_progress_in_native_blocks() {
         unsafe fn unmodeled_read(_: u64, _: u32, _: *mut c_void) -> u64 {
             u64::MAX
