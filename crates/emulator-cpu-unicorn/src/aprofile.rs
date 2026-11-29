@@ -301,7 +301,8 @@ impl Core {
         &self.execution.cpu
     }
 
-    pub(crate) fn run_turn(&self, request: Run, turn: RunTurn) -> Result<Exit, ExecutionError> {
+    pub(crate) fn run_turn(&self, request: Run, mut turn: RunTurn) -> Result<Exit, ExecutionError> {
+        turn.join();
         self.execution.turn.replace(Some(turn));
         let result = self.run(request);
         self.execution.turn.borrow_mut().take();
@@ -997,29 +998,6 @@ impl Execution {
             self.reset();
             return self.cpu.stop();
         }
-        if let Some(turn) = self.turn.borrow().as_ref() {
-            let retired = self.count.get();
-            turn.publish(retired);
-            let mut spin = 0;
-            loop {
-                let available = turn.credit(retired);
-                if available != 0 {
-                    room = room.min(available);
-                    break;
-                }
-                if self.pause_requested.as_ref().is_some_and(|stop| stop.load(Ordering::Acquire) != 0) {
-                    self.stopped.set(true);
-                    self.reset();
-                    return self.cpu.stop();
-                }
-                if spin == 64 {
-                    std::thread::yield_now();
-                    spin = 0;
-                }
-                spin += 1;
-                std::hint::spin_loop();
-            }
-        }
         // The translation filter and the 4-byte span ring cover ARM state
         // only. Thumb code runs one instruction per block: the block is
         // retranslated to a single instruction, which is debited on entry and
@@ -1046,6 +1024,28 @@ impl Execution {
             return Err("invalid A-profile block span".into());
         }
         let n = u64::from(b.bytes / 4);
+        if let Some(turn) = self.turn.borrow().as_ref() {
+            let retired = self.count.get();
+            let mut spin = 0;
+            loop {
+                let available = turn.credit(retired, n.min(room));
+                if available != 0 {
+                    room = room.min(available);
+                    break;
+                }
+                if self.pause_requested.as_ref().is_some_and(|stop| stop.load(Ordering::Acquire) != 0) {
+                    self.stopped.set(true);
+                    self.reset();
+                    return self.cpu.stop();
+                }
+                if spin == 64 {
+                    std::thread::yield_now();
+                    spin = 0;
+                }
+                spin += 1;
+                std::hint::spin_loop();
+            }
+        }
         if n > room {
             self.reset();
             return self.cpu.retry_block(room as u32);

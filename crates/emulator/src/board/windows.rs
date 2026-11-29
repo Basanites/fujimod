@@ -2,14 +2,15 @@
 use super::*;
 use fujimod_emulator_cpu::{
     Clock, ExecutionError, MProfileAction, MProfileBatchCallback, MProfileObservation, Model,
-    RunProgress, RunStatus, RunToken, RunTurn, arm::thumb,
+    RunCohort, RunStatus, RunToken, RunTurn, arm::thumb,
 };
 use std::sync::Arc;
 use std::time::Instant;
 
 // Software interrupts coordinate CPUs that may briefly spin with IRQs masked.
-// Bound the difference in executed entries while that hardware work is live.
-const SOFTWARE_INTERRUPT_LEAD: u64 = 32;
+// Give each runnable A-profile processor short, nonoverlapping grants while
+// that hardware work is live.
+const SOFTWARE_INTERRUPT_GRANT: u64 = 256;
 
 struct MProfileContext<'a> {
     state: &'a RefCell<State>,
@@ -258,32 +259,13 @@ impl Board {
                 .collect::<Vec<_>>()
         };
         let bounded = self.state.borrow().software_interrupt_work();
-        let starts = bounded.then(|| {
-            let state = self.state.borrow();
-            let epoch = state.parallel.as_ref().unwrap();
-            (0..self.cpus.len())
-                .map(|core| epoch.entered(core))
-                .collect::<Vec<_>>()
-        });
         let peers = self
             .cpus
             .iter()
             .zip(&completed)
             .filter(|(cpu, done)| !**done && cpu.model() == Model::ArmV8A)
             .count();
-        let turns = (bounded && peers > 1).then(|| {
-            self.cpus
-                .iter()
-                .zip(&completed)
-                .map(|(cpu, &done)| {
-                    RunProgress::new(if !done && cpu.model() == Model::ArmV8A {
-                        0
-                    } else {
-                        u64::MAX
-                    })
-                })
-                .collect::<Arc<[_]>>()
-        });
+        let turns = (bounded && peers > 1).then(|| Arc::new(RunCohort::default()));
         let mut boundary_change = false;
         let mut runs = vec![None; self.cpus.len()];
         let mut failure = None;
@@ -388,20 +370,12 @@ impl Board {
                 let budget = epoch.room(core);
                 if !state.released[core] || state.waiting[core] || budget == 0 {
                     completed[core] = true;
-                    if let Some(turns) = &turns {
-                        turns[core].park();
-                    }
                     continue;
                 }
                 let turn = turns
                     .as_ref()
                     .filter(|_| cpu.model() == Model::ArmV8A)
-                    .map(|turns| RunTurn {
-                        progress: turns.clone(),
-                        core,
-                        start: epoch.entered(core) - starts.as_ref().unwrap()[core],
-                        lead: SOFTWARE_INTERRUPT_LEAD,
-                    });
+                    .map(|turns| turns.turn(core, SOFTWARE_INTERRUPT_GRANT));
                 let clock = match epoch.clock(core) {
                     Ok(clock) => clock,
                     Err(error) => {

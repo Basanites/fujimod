@@ -17,7 +17,9 @@ use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 #[path = "rprofile/worker/durable.rs"]
@@ -3250,28 +3252,44 @@ mod tests {
     }
 
     #[test]
-    fn bounded_worker_stops_at_peer_credit_with_cached_native_blocks() {
-        let cpu = spawn_window_aprofile(1 << 20, SharedMemory::default(), code::CodeTracker::default()).unwrap();
-        cpu.set_execution_policy(ExecutionPolicy::Interactive).unwrap();
-        cpu.map_zeroed(0x1000, 4096, 7).unwrap();
-        write_words(&cpu, 0x1000, &[0x9100_0400, 0x17ff_ffff]); // add x0, x0, #1; b back
-        let request = Run { begin: 0x1000, until: None, watchdog_us: 0, instructions: Some(64) };
-        cpu.run(request).unwrap();
-        let progress: Arc<[RunProgress]> = Arc::new([RunProgress::new(0), RunProgress::new(0)]);
-        let token = cpu.start_turn(request, RunTurn { progress: progress.clone(), core: 0, start: 0, lead: 32 }).unwrap();
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let retired = loop {
-            let retired = progress[0].entries();
-            if retired >= 32 || std::time::Instant::now() >= until {
-                break retired;
+    fn serialized_a53_grants_keep_all_plain_read_modify_write_updates() {
+        let memory = SharedMemory::default();
+        let tracker = code::CodeTracker::default();
+        let data = Backing::aligned_zeros(4096, 4096).unwrap();
+        let instructions = Backing::aligned_zeros(4096, 4096).unwrap();
+        let group = Arc::new(RunCohort::default());
+        let cpus = (0..4).map(|core| {
+            let cpu = spawn_window_aprofile(1 << 20, memory.clone(), tracker.clone()).unwrap();
+            cpu.set_execution_policy(ExecutionPolicy::Interactive).unwrap();
+            let alias = 0x8000 + core * 4096;
+            unsafe {
+                cpu.map_physical(alias, 0x8000, 4096, 3, NonNull::new(data.as_ptr()).unwrap()).unwrap();
+                cpu.map_physical(0x1000, 0x1000, 4096, 7, NonNull::new(instructions.as_ptr()).unwrap()).unwrap();
             }
-            thread::yield_now();
-        };
-        progress[1].park();
-        poll_to_completion(&cpu, token).unwrap();
-        assert_eq!(retired, 32);
-        assert_eq!(cpu.instruction_progress(), Some(64));
-        assert_eq!(read_scalar(&cpu, Register::X(0)), Some(64));
+            cpu.write_register(Register::X(1), &alias.to_le_bytes()).unwrap();
+            cpu.write_register(Register::X(3), &(1u64 << core).to_le_bytes()).unwrap();
+            // ldr w2,[x1]; orr w2,w2,w3; str w2,[x1]; b .
+            if core == 0 {
+                write_words(&cpu, 0x1000, &[0xb940_0022, 0x2a03_0042, 0xb900_0022, 0x1400_0000]);
+            }
+            cpu
+        }).collect::<Vec<_>>();
+
+        let mut gate = group.turn(4, 1);
+        gate.join();
+        assert_eq!(gate.credit(0, 1), 1);
+        let tokens = cpus.iter().enumerate().map(|(core, cpu)| cpu.start_turn(
+            Run { begin: 0x1000, until: None, watchdog_us: 0, instructions: Some(4) },
+            group.turn(core, 2),
+        ).unwrap()).collect::<Vec<_>>();
+        drop(gate);
+        for (cpu, token) in cpus.iter().zip(tokens) {
+            poll_to_completion(cpu, token).unwrap();
+            assert_eq!(cpu.instruction_progress(), Some(4));
+        }
+        let mut word = [0; 4];
+        cpus[0].read_memory(0x8000, &mut word).unwrap();
+        assert_eq!(u32::from_le_bytes(word), 15);
     }
 
     #[test]
