@@ -1474,7 +1474,9 @@ impl Board {
         #[cfg(not(target_os = "emscripten"))]
         let shared = self.parallel_window_ticks.and_then(|_| {
             let routes = self.state.borrow().bus.worker_routes(physical, bytes);
-            (!routes.is_empty()).then(|| std::sync::Arc::new(parallel_bus::Port {
+            let local = is_m4 && physical < mprofile::window::END
+                && physical.saturating_add(bytes as u64) > mprofile::window::BASE;
+            (local || !routes.is_empty()).then(|| std::sync::Arc::new(parallel_bus::Port {
                 routes,
                 core,
                 base: physical,

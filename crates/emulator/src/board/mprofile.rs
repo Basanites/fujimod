@@ -1,5 +1,7 @@
 //! M-profile architectural state on the board timeline. No firmware policy.
 mod batches;
+#[cfg(not(target_os = "emscripten"))]
+pub(super) mod window;
 #[cfg(test)]
 mod cache_tests;
 #[cfg(test)]

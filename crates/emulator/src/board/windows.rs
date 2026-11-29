@@ -18,6 +18,8 @@ struct MProfileContext<'a> {
     state: &'a RefCell<State>,
     cpu: &'a dyn Cpu,
     core: usize,
+    #[cfg(not(target_os = "emscripten"))]
+    local: Option<Arc<mprofile::window::WindowProfile>>,
 }
 
 unsafe fn mprofile_observe(
@@ -60,6 +62,8 @@ impl Board {
         let started = Instant::now();
         #[cfg(not(target_os = "emscripten"))]
         let host_devices;
+        #[cfg(target_os = "emscripten")]
+        let host_devices = false;
         {
             let mut state = self.state.borrow_mut();
             let now = state.timeline.now();
@@ -100,7 +104,7 @@ impl Board {
             }
         }
         let result = loop {
-            match self.run_window_processors() {
+            match self.run_window_processors(host_devices) {
                 Ok(true) if !self.host_pause.get() => continue,
                 result => break result,
             }
@@ -172,6 +176,12 @@ impl Board {
             ),
         };
         if let Some(cx) = mprofile {
+            #[cfg(not(target_os = "emscripten"))]
+            if let Some(local) = &cx.local {
+                return cpu
+                    .start_local_mprofile(request, local.clone())
+                    .map_err(|error| error.to_string());
+            }
             // This context is owned by run_window_processors until every token is joined.
             let observe = MProfileBatchCallback {
                 observe: mprofile_observe,
@@ -185,7 +195,7 @@ impl Board {
         }
     }
 
-    fn run_window_processors(&self) -> Result<bool, String> {
+    fn run_window_processors(&self, _host_devices: bool) -> Result<bool, String> {
         let contexts: Vec<_> = self
             .cpus
             .iter()
@@ -195,6 +205,8 @@ impl Board {
                     state: &self.state,
                     cpu: &**cpu,
                     core,
+                    #[cfg(not(target_os = "emscripten"))]
+                    local: _host_devices.then(Arc::default),
                 })
             })
             .collect();
@@ -240,7 +252,13 @@ impl Board {
                 .map(|core| epoch.entered(core))
                 .collect::<Vec<_>>()
         });
-        let turns = bounded.then(|| {
+        let peers = self
+            .cpus
+            .iter()
+            .zip(&completed)
+            .filter(|(cpu, done)| !**done && cpu.model() == Model::ArmV8A)
+            .count();
+        let turns = (bounded && peers > 1).then(|| {
             self.cpus
                 .iter()
                 .zip(&completed)
@@ -305,6 +323,16 @@ impl Board {
                     *run = None;
                     made_progress = true;
                     let mut state = self.state.borrow_mut();
+                    #[cfg(not(target_os = "emscripten"))]
+                    if let Some(local) = contexts[core].as_ref().and_then(|cx| cx.local.as_ref()) {
+                        state.mprofile[core] = local.recover();
+                        if state.mprofile[core].is_none() {
+                            failure.get_or_insert_with(|| {
+                                "M-profile worker did not return its controller".into()
+                            });
+                            continue;
+                        }
+                    }
                     let result = state.sync(cpu, core).and_then(|()| match result {
                         Ok(Exit::Stopped) => Ok(()),
                         Ok(Exit::MProfileExceptionReturn(target)) if contexts[core].is_some() => {
@@ -369,6 +397,12 @@ impl Board {
                     }
                 };
                 state.accounted[core] = 0;
+                #[cfg(not(target_os = "emscripten"))]
+                let local = contexts[core].as_ref().and_then(|cx| cx.local.as_ref());
+                #[cfg(not(target_os = "emscripten"))]
+                if let Some(local) = local {
+                    local.lend(state.mprofile[core].take().unwrap());
+                }
                 drop(state);
                 match self.start_window_processor(
                     core,
@@ -381,7 +415,13 @@ impl Board {
                         *run = Some(token);
                         made_progress = true;
                     }
-                    Err(error) => failure = Some(error),
+                    Err(error) => {
+                        #[cfg(not(target_os = "emscripten"))]
+                        if let Some(local) = local {
+                            self.state.borrow_mut().mprofile[core] = local.recover();
+                        }
+                        failure = Some(error);
+                    }
                 }
             }
             if runs.iter().all(Option::is_none) {
@@ -609,5 +649,84 @@ mod tests {
         assert_eq!(board.now(), 100);
         assert_eq!(board.instruction_counts(), [3, 1]);
         assert_eq!(board.interactive_window_count(), 1);
+    }
+
+    #[cfg(feature = "dynarmic")]
+    #[test]
+    fn fixed_window_services_nvic_on_its_owning_processor() {
+        use factory::{Graph, MemoryMap, Options, Peripheral, Processor, Ram};
+        use fujimod_catalog_configuration::RunCpuBackend;
+        use fujimod_emulator_cpu::arm::Register as Arm;
+
+        let mut board = Graph {
+            processors: vec![Processor {
+                model: Model::CortexM4,
+                cpu_backend: RunCpuBackend::Dynarmic,
+                registers: vec![],
+                released: true,
+                parked_until_sgi: false,
+                mprofile: Some(mprofile::Config {
+                    clock_hz: 100_000_000,
+                    board_ticks_per_second: 1_000_000_000,
+                    vector_base: 0,
+                }),
+                rprofile: None,
+            }],
+            ram: vec![Ram {
+                base: 0,
+                size: 0x4000,
+            }],
+            dma_mappings: vec![memory::BusMapping::ram(0, 0x4000)],
+            mappings: vec![MemoryMap {
+                core: 0,
+                address: 0,
+                physical: 0,
+                size: 0x4000,
+                permissions: 7,
+            }],
+            peripherals: vec![Peripheral {
+                core: 0,
+                address: 0xe000_0000,
+                physical: 0xe000_0000,
+                size: 0x100000,
+            }],
+            decoders: vec![],
+            instructions_per_tick: fujimod_emulator_cpu::timeline::Ratio::new(1, 1).unwrap(),
+        }
+        .build(
+            Options::new(RunEngine::Unicorn)
+                .with_parallel_windows(100)
+                .unwrap(),
+            Bus::new(bus::Mode::Strict),
+            None,
+        )
+        .unwrap();
+        board
+            .write_physical(0, &[0x00, 0x20, 0, 0, 0x01, 0x01, 0, 0])
+            .unwrap();
+        let code: Vec<u8> = [
+            0x2101u16, // movs r1, #1
+            0x4802,    // ldr r0, [pc, #8]
+            0x6001,    // str r1, [r0]
+            0x6802,    // ldr r2, [r0]
+            0xbf30,    // wfi
+            0xbf00,    // nop
+            0xe100, 0xe000, // NVIC_ISER0
+        ]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+        board.write_physical(0x100, &code).unwrap();
+        board
+            .set_execution_policy(ExecutionPolicy::Interactive)
+            .unwrap();
+        board.run_until(100, 8).unwrap();
+        assert_eq!(
+            board.read_register(0, Register::Arm32(Arm::R(2))).unwrap(),
+            1
+        );
+        assert_eq!(board.instruction_counts(), [5]);
+        assert_eq!(*board.mmio_callback_counts.borrow(), [0]);
+        assert!(board.state.borrow().waiting[0]);
     }
 }

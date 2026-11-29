@@ -365,6 +365,11 @@ pub trait SharedMmio: Send + Sync {
         size: u32,
         value: Option<u64>,
     ) -> Option<Result<u64, String>>;
+
+    /// A core-local device may also use registers of its owning processor.
+    fn access_on(&self, _cpu: &dyn Cpu, tick: u64, offset: u64, size: u32, value: Option<u64>) -> Option<Result<u64, String>> {
+        self.access(tick, offset, size, value)
+    }
 }
 /// A device-published register value or bounded FIFO word that can be read
 /// directly by an execution backend. Clocked values are evaluated against an
@@ -523,6 +528,11 @@ pub enum MProfileAction {
 
 pub type MProfileObserver<'a> =
     dyn FnMut(MProfileObservation) -> Result<MProfileAction, ExecutionError> + 'a;
+
+/// An architectural controller executing with its CPU's thread-local handle.
+pub trait LocalMProfile: Send + Sync {
+    fn run(&self, cpu: &dyn Cpu, request: Run, paused: &dyn Fn() -> bool) -> Result<Exit, ExecutionError>;
+}
 
 /// Owner-side observation of a remotely executing M-profile batch.
 #[derive(Clone, Copy)]
@@ -1087,6 +1097,9 @@ pub trait Cpu {
     /// Start a run whose block admissions honor shared instruction credit.
     fn start_turn(&self, _request: Run, _turn: RunTurn) -> Result<RunToken, ExecutionError> {
         Err("backend does not support shared instruction credit".into())
+    }
+    fn start_local_mprofile(&self, _request: Run, _controller: Arc<dyn LocalMProfile>) -> Result<RunToken, ExecutionError> {
+        Err("backend does not support a worker-local M-profile controller".into())
     }
     /// Start a batch and return its token before serving observations.
     /// # Safety

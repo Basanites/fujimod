@@ -416,8 +416,7 @@ enum Message {
     Run {
         id: u64,
         request: Run,
-        mprofile_batch: bool,
-        turn: Option<RunTurn>,
+        mode: RunMode,
     },
     CallbackResponse {
         id: u64,
@@ -428,6 +427,13 @@ enum Message {
     ReleaseSnapshot(u64),
     SetRunWakeup(RunWakeup),
     Shutdown,
+}
+
+enum RunMode {
+    Plain,
+    Bounded(RunTurn),
+    MProfileOwner,
+    MProfileLocal(Arc<dyn LocalMProfile>),
 }
 
 enum Event {
@@ -897,7 +903,7 @@ impl WorkerLoop {
         let clock = self.clock.get()?;
         let access = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let tick = clock.after(engine.progress().unwrap_or(0))?.now;
-            Ok::<_, String>(shared.access(tick, offset, size, value))
+            Ok::<_, String>(shared.access_on(engine.cpu(), tick, offset, size, value))
         }));
         let error = match access {
             Ok(Ok(Some(Ok(result)))) => return Some(result),
@@ -1292,10 +1298,10 @@ fn serve(
             Message::Request { operation, reply } => {
                 let _ = reply.send(dispatch(&context, &engine, operation));
             }
-            Message::Run { id, request, mprofile_batch, turn } => {
+            Message::Run { id, request, mode } => {
                 context.callback_error.borrow_mut().take();
-                let mut result = if mprofile_batch {
-                    cpu.run_mprofile_batch(request, &mut |observation| {
+                let mut result = match mode {
+                    RunMode::MProfileOwner => cpu.run_mprofile_batch(request, &mut |observation| {
                         if context.pause_requested.load(Ordering::Acquire) != 0 {
                             return Ok(MProfileAction::Stop);
                         }
@@ -1303,11 +1309,13 @@ fn serve(
                             CallbackResult::MProfile(action) => action,
                             _ => Err("M-profile worker observer disconnected".into()),
                         }
-                    })
-                } else if let (Some(turn), Engine::Aprofile(cpu)) = (turn, &engine) {
-                    cpu.run_turn(request, turn)
-                } else {
-                    engine.run(request)
+                    }),
+                    RunMode::MProfileLocal(controller) => controller.run(cpu, request, &|| context.pause_requested.load(Ordering::Acquire) != 0),
+                    RunMode::Bounded(turn) => match &engine {
+                        Engine::Aprofile(cpu) => cpu.run_turn(request, turn),
+                        _ => Err("bounded execution requires A-profile".into()),
+                    },
+                    RunMode::Plain => engine.run(request),
                 };
                 if let Some(error) = context.callback_error.borrow_mut().take() {
                     result = Err(ExecutionError::Backend(error));
@@ -1873,7 +1881,7 @@ impl CpuWorker {
         result.unwrap_or(CallbackResult::Error)
     }
 
-    fn start(&self, request: Run, observer: Option<MProfileBatchCallback>, turn: Option<RunTurn>) -> Result<RunToken, ExecutionError> {
+    fn start(&self, request: Run, mode: RunMode, observer: Option<MProfileBatchCallback>) -> Result<RunToken, ExecutionError> {
         if self.running.get() {
             return Err(ExecutionError::Backend(
                 "nested Unicorn worker execution is refused".into(),
@@ -1890,7 +1898,7 @@ impl CpuWorker {
         self.pending_callback.borrow_mut().take();
         self.run_result.borrow_mut().take();
         self.mprofile_batch.set(observer);
-        if self.commands.send(Message::Run { id, request, mprofile_batch: observer.is_some(), turn }).is_err() {
+        if self.commands.send(Message::Run { id, request, mode }).is_err() {
             self.mprofile_batch.set(None);
             return Err(ExecutionError::Backend(
                 "Unicorn CPU worker disconnected".into(),
@@ -2297,13 +2305,19 @@ impl Cpu for CpuWorker {
         self.unit(Operation::RevalidateCode)
     }
     fn start_run(&self, request: Run) -> Result<RunToken, ExecutionError> {
-        self.start(request, None, None)
+        self.start(request, RunMode::Plain, None)
     }
     fn start_turn(&self, request: Run, turn: RunTurn) -> Result<RunToken, ExecutionError> {
         if self.pending_interrupts.is_none() {
             return Err("instruction credit requires a windowed AArch64 worker".into());
         }
-        self.start(request, None, Some(turn))
+        self.start(request, RunMode::Bounded(turn), None)
+    }
+    fn start_local_mprofile(&self, request: Run, controller: Arc<dyn LocalMProfile>) -> Result<RunToken, ExecutionError> {
+        if !self.external_mprofile {
+            return Err("worker does not support M-profile batches".into());
+        }
+        self.start(request, RunMode::MProfileLocal(controller), None)
     }
     unsafe fn start_mprofile_batch(
         &self,
@@ -2313,7 +2327,7 @@ impl Cpu for CpuWorker {
         if !self.external_mprofile {
             return Err("worker does not support M-profile batches".into());
         }
-        self.start(request, Some(callback), None)
+        self.start(request, RunMode::MProfileOwner, Some(callback))
     }
     fn run_mprofile_batch(
         &self,

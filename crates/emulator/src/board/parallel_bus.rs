@@ -3,7 +3,7 @@
 use super::interrupts::shared::SharedGic;
 use super::memory::DmaView;
 use fujimod_emulator_cpu::{
-    SharedMmio,
+    Cpu, SharedMmio,
     timeline::{Event, Target},
 };
 use fujimod_emulator_devices::{
@@ -188,6 +188,19 @@ pub(super) struct Port {
     pub(super) base: u64,
 }
 impl SharedMmio for Port {
+    fn access_on(
+        &self,
+        cpu: &dyn Cpu,
+        tick: u64,
+        offset: u64,
+        size: u32,
+        value: Option<u64>,
+    ) -> Option<Result<u64, String>> {
+        let address = self.base.checked_add(offset)?;
+        super::mprofile::window::access(cpu, tick, address, size, value)
+            .or_else(|| self.access(tick, offset, size, value))
+    }
+
     fn access(
         &self,
         tick: u64,
