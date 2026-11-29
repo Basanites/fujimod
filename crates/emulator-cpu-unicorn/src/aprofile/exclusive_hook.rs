@@ -46,7 +46,9 @@ unsafe extern "C" fn exclusive(data: *mut c_void, address: u64, size: usize, op:
             // The native engine owns address faults and the host CAS.
             e.memory.canonical(e.id.get(), address, size).ok()
         };
-        if op == LOAD && physical.is_some() && e.watch_a64_exclusives.get() {
+        if op == LOAD && physical.is_some() && e.watch_a64_exclusives.get()
+            && !e.memory.window_write_watches()
+        {
             e.memory.watch_exclusive(e.id.get(), address, size)?;
         }
         let mut monitor = e

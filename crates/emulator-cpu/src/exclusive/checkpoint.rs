@@ -100,6 +100,7 @@ impl Monitors {
                 .values()
                 .any(|slot| slot.invalidates_on_write && slot.reservation.is_some()),
             cores,
+            window_writes: Default::default(),
         })
     }
 }

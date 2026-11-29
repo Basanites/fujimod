@@ -95,6 +95,7 @@ struct Execution {
     // following setters).
     exclusive_exits: Cell<bool>,
     a64_monitor: Cell<Option<exclusive::Owner>>,
+    watch_all_stores: Cell<bool>,
     watch_a64_exclusives: Cell<bool>,
     owner_mpidr: Cell<bool>,
     board_mpidr: Cell<bool>,
@@ -168,6 +169,7 @@ impl Core {
         let record = cpu
             .accounting()
             .ok_or("counted A-profile requires block accounting")?;
+        let watch_all_stores = pending_interrupts.is_some();
         let e = Rc::new(Execution {
             cpu: Rc::new(cpu),
             memory,
@@ -225,6 +227,7 @@ impl Core {
             stores: RefCell::new(vec![]),
             exclusive_exits: Cell::new(false),
             a64_monitor: Cell::new(None),
+            watch_all_stores: Cell::new(watch_all_stores),
             watch_a64_exclusives: Cell::new(false),
             owner_mpidr: Cell::new(false),
             board_mpidr: Cell::new(false),

@@ -132,6 +132,7 @@ struct State {
     bindings: Vec<View>,
     pages: HashMap<usize, Page>,
     watches: HashMap<usize, Vec<u64>>,
+    exclusive_pages: HashSet<u64>,
     invalidations: Vec<Invalidation>,
     invalidation_owners: Vec<Arc<AtomicBool>>,
     active: HashSet<usize>,
@@ -149,6 +150,7 @@ pub struct SharedMemory {
     // the next backing page receives a translation.
     code_pages: Arc<AtomicU64>,
     monitors: exclusive::Shared,
+    window_write_watches: Arc<AtomicBool>,
     data_lines: Arc<std::sync::OnceLock<Arc<crate::rprofile::data_cache::Lines>>>,
 }
 impl Default for SharedMemory {
@@ -157,6 +159,7 @@ impl Default for SharedMemory {
             state: Arc::new(Mutex::new(State::default())),
             code_pages: Arc::default(),
             monitors: Arc::new(Mutex::new(exclusive::Monitors::default())),
+            window_write_watches: Arc::default(),
             data_lines: Arc::default(),
         }
     }
@@ -173,6 +176,32 @@ impl SharedMemory {
     pub fn exclusive_domain(&self) -> exclusive::Shared {
         self.monitors.clone()
     }
+
+    /// Activate reservation watches with the processor cohort stopped. Each
+    /// A-profile worker installs its queued watches before it can execute.
+    pub fn begin_exclusive_window(&self) -> Result<ExclusiveWindow<'_>, String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "shared CPU memory poisoned")?;
+        if !state.run_policies.is_empty() {
+            return Err("arming exclusive watches requires stopped processors".into());
+        }
+        let pages = self
+            .monitors
+            .lock()
+            .map_err(|_| "exclusive monitors poisoned")?
+            .begin_write_watch_window();
+        let State {
+            bindings, views, exclusive_pages, watches, ..
+        } = &mut *state;
+        for page in pages {
+            Memory::watch_physical_page(bindings, views, page, watches);
+            exclusive_pages.insert(page);
+        }
+        self.window_write_watches.store(true, Ordering::Release);
+        Ok(ExclusiveWindow { memory: self })
+    }
     /// The dirty-line owners shared by every data cache of this memory space.
     pub(crate) fn data_lines(
         &self,
@@ -188,6 +217,21 @@ impl SharedMemory {
         }
         let lines = Arc::new(crate::rprofile::data_cache::Lines::new(geometry)?);
         Ok(self.data_lines.get_or_init(|| lines).clone())
+    }
+}
+
+pub struct ExclusiveWindow<'a> {
+    memory: &'a SharedMemory,
+}
+
+impl Drop for ExclusiveWindow<'_> {
+    fn drop(&mut self) {
+        self.memory
+            .monitors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .end_write_watch_window();
+        self.memory.window_write_watches.store(false, Ordering::Release);
     }
 }
 #[derive(Default)]
@@ -485,9 +529,12 @@ impl Memory {
             physical,
         };
         // A newly mapped alias must watch code already translated elsewhere.
-        let State { pages, watches, .. } = &mut *s;
+        let State { bindings, exclusive_pages, pages, watches, .. } = &mut *s;
         for (&base, page) in pages.iter() {
             Self::watch_aliases(&[view], base, page.watches, watches);
+        }
+        for &page in exclusive_pages.iter() {
+            Self::watch_physical_page(bindings, &[view], page, watches);
         }
         s.views.push(view);
     }
@@ -531,25 +578,64 @@ impl Memory {
         }
     }
     fn watch_aliases(views: &[View], base: usize, watches: u8, out: &mut HashMap<usize, Vec<u64>>) -> bool {
-        let granule = WATCH_BYTES as u64;
         let mut queued = false;
         for block in 0..WATCHES_PER_PAGE {
             if watches & (1 << block) == 0 {
                 continue;
             }
             let start = base + block * WATCH_BYTES;
-            for view in views {
-                let begin = start.max(view.pointer);
-                let end = (start + WATCH_BYTES).min(view.pointer + view.bytes);
-                if begin < end {
-                    let first = (view.address + (begin - view.pointer) as u64) / granule;
-                    let last = (view.address + (end - view.pointer - 1) as u64) / granule;
-                    out.entry(view.core).or_default().extend((first..=last).map(|page| page * granule));
-                    queued = true;
-                }
+            queued |= Self::watch_backing_span(views, start, start + WATCH_BYTES, out);
+        }
+        queued
+    }
+
+    fn watch_backing_span(
+        views: &[View],
+        start: usize,
+        stop: usize,
+        out: &mut HashMap<usize, Vec<u64>>,
+    ) -> bool {
+        let granule = WATCH_BYTES as u64;
+        let mut queued = false;
+        for view in views {
+            let begin = start.max(view.pointer);
+            let end = stop.min(view.pointer + view.bytes);
+            if begin < end {
+                let first = (view.address + (begin - view.pointer) as u64) / granule;
+                let last = (view.address + (end - view.pointer - 1) as u64) / granule;
+                out.entry(view.core)
+                    .or_default()
+                    .extend((first..=last).map(|page| page * granule));
+                queued = true;
             }
         }
         queued
+    }
+
+    fn watch_physical_page(
+        bindings: &[View],
+        views: &[View],
+        page: u64,
+        out: &mut HashMap<usize, Vec<u64>>,
+    ) {
+        let mut covered = HashSet::default();
+        for binding in bindings {
+            let Some(physical) = binding.physical else { continue };
+            let first = page.max(physical);
+            let end = page.saturating_add(exclusive::WRITE_WATCH_PAGE)
+                .min(physical + binding.bytes as u64);
+            if first < end {
+                let start = binding.pointer + (first - physical) as usize;
+                let stop = binding.pointer + (end - physical) as usize;
+                if covered.insert((start, stop)) {
+                    Self::watch_backing_span(views, start, stop, out);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn window_write_watches(&self) -> bool {
+        self.shared.window_write_watches.load(Ordering::Acquire)
     }
     fn invalidation_aliases(
         views: &[View],

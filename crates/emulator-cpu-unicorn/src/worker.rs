@@ -3297,6 +3297,65 @@ mod tests {
         flag_rendezvous(true);
     }
 
+    #[test]
+    fn window_watches_arm_before_guest_execution_and_follow_ram_aliases() {
+        const CODE: u64 = 0x1000;
+        const PHYSICAL: u64 = 0x4000;
+        const ALIAS: u64 = 0x8000;
+        let memory = SharedMemory::default();
+        let tracker = code::CodeTracker::default();
+        let data = Backing::aligned_zeros(8192, 4096).unwrap();
+        let instructions = Backing::aligned_zeros(4096, 4096).unwrap();
+        let cpu = |address| {
+            let cpu = spawn_window_aprofile(1 << 20, memory.clone(), tracker.clone()).unwrap();
+            cpu.set_execution_policy(ExecutionPolicy::Interactive).unwrap();
+            unsafe {
+                cpu.map_physical(CODE, CODE, 4096, 7, NonNull::new(instructions.as_ptr()).unwrap()).unwrap();
+                cpu.map_physical(address, PHYSICAL, 8192, 3, NonNull::new(data.as_ptr()).unwrap()).unwrap();
+            }
+            cpu.write_register(Register::X(1), &address.to_le_bytes()).unwrap();
+            cpu
+        };
+        let reader = cpu(PHYSICAL);
+        let writer = cpu(ALIAS);
+        // ldxr w0,[x1]; stxr w2,w3,[x1]; str w3,[x1]
+        write_words(&reader, CODE, &[0x885f_7c20, 0x8802_7c23, 0xb900_0023]);
+        let domain = memory.exclusive_domain();
+        let companion = domain.lock().unwrap().register(16).unwrap();
+
+        {
+            let _window = memory.begin_exclusive_window().unwrap();
+            one_step(&writer, CODE + 8).unwrap(); // Fill the unwatched TLB.
+            one_step(&reader, CODE).unwrap();
+            one_step(&reader, CODE + 4).unwrap();
+            assert_eq!(read_scalar(&reader, Register::X(2)), Some(1));
+            let mut monitors = domain.lock().unwrap();
+            monitors.load(companion, PHYSICAL + 4096, 4);
+            assert_eq!(monitors.reservation(companion), None);
+        }
+
+        let _window = memory.begin_exclusive_window().unwrap();
+        one_step(&reader, CODE).unwrap();
+        one_step(&writer, CODE + 8).unwrap(); // Same-valued write through an alias.
+        one_step(&reader, CODE + 4).unwrap();
+        assert_eq!(read_scalar(&reader, Register::X(2)), Some(1));
+        one_step(&reader, CODE).unwrap();
+        one_step(&reader, CODE + 4).unwrap();
+        assert_eq!(read_scalar(&reader, Register::X(2)), Some(0));
+
+        // A later alias of an armed page must install the same watch.
+        let remap = ALIAS + 8192;
+        unsafe {
+            writer.map_physical(remap, PHYSICAL + 4096, 4096, 3,
+                NonNull::new(data.as_ptr().add(4096)).unwrap()).unwrap();
+        }
+        writer.write_register(Register::X(1), &remap.to_le_bytes()).unwrap();
+        domain.lock().unwrap().load(companion, PHYSICAL + 4096, 4);
+        assert!(domain.lock().unwrap().reservation(companion).is_some());
+        one_step(&writer, CODE + 8).unwrap();
+        assert_eq!(domain.lock().unwrap().reservation(companion), None);
+    }
+
     fn flag_rendezvous(exclusive: bool) {
         const CODE: u64 = 0x1000;
         const PHYSICAL: u64 = 0x8000;

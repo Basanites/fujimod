@@ -59,6 +59,8 @@ impl Board {
     pub(super) fn run_fixed_window(&self, end: u64, room: u64) -> Result<(), String> {
         let started = Instant::now();
         #[cfg(not(target_os = "emscripten"))]
+        let exclusive_window = self.window_services.begin_processor_window()?;
+        #[cfg(not(target_os = "emscripten"))]
         let host_devices;
         {
             let mut state = self.state.borrow_mut();
@@ -116,6 +118,8 @@ impl Board {
                 result => break result,
             }
         };
+        #[cfg(not(target_os = "emscripten"))]
+        drop(exclusive_window);
         let mut state = self.state.borrow_mut();
         let epoch = state.parallel.take().unwrap();
         #[cfg(not(target_os = "emscripten"))]

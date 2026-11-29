@@ -732,6 +732,10 @@ impl Graph {
         }
         board.parallel_window_ticks = options.parallel_window_ticks;
         #[cfg(not(target_os = "emscripten"))]
+        if board.parallel_window_ticks.is_some() {
+            board.window_services.install_processor_memory(shared_memory);
+        }
+        #[cfg(not(target_os = "emscripten"))]
         if let Some(gic) = shared_gic {
             board.window_services.install_gic(gic);
         }

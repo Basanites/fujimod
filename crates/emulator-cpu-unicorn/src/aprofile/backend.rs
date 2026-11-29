@@ -345,6 +345,13 @@ impl Cpu for Core {
         let _reservation =
             e.memory
                 .reserve_run(e.id.get(), e.policy.get(), e.pause_requested.is_some())?;
+        if e.pending_interrupts.is_some() {
+            let watch_all = !e.memory.window_write_watches();
+            if e.watch_all_stores.get() != watch_all {
+                e.cpu.check(unsafe { crate::ffi::uc_embedder_watch_all_stores(e.cpu.raw, watch_all) })?;
+                e.watch_all_stores.set(watch_all);
+            }
+        }
         if e.a64_monitor.get().is_some() && e.pause_requested.is_some() {
             e.memory.apply_watches()?;
         }

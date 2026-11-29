@@ -1,12 +1,13 @@
 //! Logical exclusive monitors: native debug exits clear the host reservation.
 mod checkpoint;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
 
 pub type Shared = Arc<Mutex<Monitors>>;
+pub const WRITE_WATCH_PAGE: u64 = 4096;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Owner(u64);
 impl Owner {
@@ -35,6 +36,30 @@ pub struct Monitors {
     reservations: u64,
     observing_writes: bool,
     cores: BTreeMap<Owner, Slot>,
+    window_writes: WindowWrites,
+}
+
+#[derive(Clone, Default)]
+struct WindowWrites {
+    active: bool,
+    armed: BTreeSet<u64>,
+    requested: BTreeSet<u64>,
+}
+
+impl WindowWrites {
+    fn requires_watch(&mut self, address: u64, size: usize) -> bool {
+        let first = address / WRITE_WATCH_PAGE;
+        let last = address.saturating_add(size.saturating_sub(1) as u64) / WRITE_WATCH_PAGE;
+        let mut missing = false;
+        for page in first..=last {
+            let base = page * WRITE_WATCH_PAGE;
+            if !self.armed.contains(&base) {
+                self.requested.insert(base);
+                missing = true;
+            }
+        }
+        missing
+    }
 }
 #[derive(Clone)]
 struct Slot {
@@ -61,12 +86,17 @@ impl Monitors {
     }
     /// Whole-board restore also rolls memory back, unlike CPU-only restore.
     pub fn restore_checkpoint(&mut self, saved: &Self) -> Result<(), String> {
+        if self.window_writes.active {
+            return Err("exclusive checkpoint restore requires stopped processors".into());
+        }
         self.validate_checkpoint(saved)?;
         // The saved archive carries its own generation, which may collide with
         // one a live reader already cached an answer for. Move past both so a
         // restore always reads as a new reservation state.
         let next = self.reservations.max(saved.reservations).wrapping_add(1);
+        let window_writes = std::mem::take(&mut self.window_writes);
         self.clone_from(saved);
+        self.window_writes = window_writes;
         self.reservations = next;
         Ok(())
     }
@@ -150,11 +180,36 @@ impl Monitors {
         })
     }
     pub fn load(&mut self, core: Owner, address: u64, size: usize) {
+        // All supported reservation granules divide WRITE_WATCH_PAGE. A
+        // reservation starting on an unwatched page may fail its next store
+        // until the board arms the page with every processor stopped.
+        if self.window_writes.active && self.window_writes.requires_watch(address, size) {
+            self.clear(core);
+            return;
+        }
         self.cores
             .get_mut(&core)
             .expect("exclusive owner was not registered")
             .reservation = Some(Reservation { address, size });
         self.bump_reservations();
+    }
+
+    /// Begin a window with all processors stopped. Every writer must install
+    /// the returned physical-page watches before running guest instructions.
+    /// Reservations restored from an archive are included in the first window.
+    pub fn begin_write_watch_window(&mut self) -> BTreeSet<u64> {
+        assert!(!self.window_writes.active);
+        for reservation in self.cores.values().filter_map(|slot| slot.reservation) {
+            self.window_writes.requires_watch(reservation.address, reservation.size);
+        }
+        let requested = std::mem::take(&mut self.window_writes.requested);
+        self.window_writes.armed.extend(&requested);
+        self.window_writes.active = true;
+        requested
+    }
+
+    pub fn end_write_watch_window(&mut self) {
+        self.window_writes.active = false;
     }
     fn bump_reservations(&mut self) {
         self.reservations = self.reservations.wrapping_add(1);
@@ -246,11 +301,7 @@ impl Monitors {
         if saved.epoch == self.epoch
             && let Some(r) = saved.reservation
         {
-            self.cores
-                .get_mut(&core)
-                .expect("exclusive owner was not registered")
-                .reservation = Some(r);
-            self.bump_reservations();
+            self.load(core, r.address, r.size);
         }
     }
 }

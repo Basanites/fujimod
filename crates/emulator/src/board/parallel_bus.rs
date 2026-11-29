@@ -11,6 +11,7 @@ use fujimod_emulator_devices::{
     Cx, Device, Host, PostedWrite, Record, gic::InterruptController, graph::Mapping,
     graphics::scanout::Frame,
 };
+use fujimod_emulator_cpu_unicorn::memory::{ExclusiveWindow, SharedMemory};
 use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex, OnceLock, RwLock,
@@ -74,6 +75,7 @@ pub(super) struct Route {
 pub(super) struct WindowServices {
     current: RwLock<Option<Window>>,
     gic: OnceLock<SharedGic>,
+    processor_memory: OnceLock<SharedMemory>,
 }
 struct Window {
     dma: DmaView,
@@ -166,6 +168,14 @@ fn overlay_write(address: u64, end: u64, out: &mut [u8], target: u64, bytes: &[u
     }
 }
 impl WindowServices {
+    pub(super) fn install_processor_memory(&self, memory: SharedMemory) {
+        assert!(self.processor_memory.set(memory).is_ok());
+    }
+
+    pub(super) fn begin_processor_window(&self) -> Result<Option<ExclusiveWindow<'_>>, String> {
+        self.processor_memory.get().map(SharedMemory::begin_exclusive_window).transpose()
+    }
+
     pub(super) fn install_gic(&self, gic: SharedGic) {
         assert!(self.gic.set(gic).is_ok());
     }
