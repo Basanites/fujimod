@@ -80,6 +80,7 @@ pub struct Options {
     epoch: Option<(u64, Vec<u64>)>,
     ram_fill: Option<u8>,
     unicorn_workers: Option<bool>,
+    parallel_window_ticks: Option<u64>,
 }
 
 impl Options {
@@ -90,6 +91,7 @@ impl Options {
             epoch: None,
             ram_fill: None,
             unicorn_workers: None,
+            parallel_window_ticks: None,
         }
     }
 
@@ -109,6 +111,15 @@ impl Options {
     pub fn with_translation_cache_size_bytes(mut self, bytes: u32) -> Self {
         self.translation_cache_size_bytes = Some(bytes);
         self
+    }
+
+    /// Provision thread-owned processors for fixed Interactive windows.
+    pub fn with_parallel_windows(mut self, ticks: u64) -> Result<Self, String> {
+        if ticks == 0 {
+            return Err("parallel window width must be positive".into());
+        }
+        self.parallel_window_ticks = Some(ticks);
+        Ok(self)
     }
 
     /// Run a Unicorn XP5 board's cores on worker threads in concurrent
@@ -239,6 +250,15 @@ impl Engines {
             options.engine,
             graph.processors.iter().map(|processor| processor.model),
         )?;
+        if options.parallel_window_ticks.is_some()
+            && (options.engine != RunEngine::Unicorn
+                || cfg!(target_os = "emscripten")
+                || !graph.processors.iter().all(|p| matches!(p.model, Model::ArmV8A | Model::CortexM4))
+                || graph.processors.iter().any(|p| p.model == Model::CortexM4
+                    && p.cpu_backend != RunCpuBackend::Dynarmic))
+        {
+            return Err("fixed windows require Unicorn AArch64 or Dynarmic Cortex-M processors".into());
+        }
         let need_uc = graph
             .processors
             .iter()
@@ -286,6 +306,15 @@ impl Engines {
                 any(target_os = "linux", target_os = "macos")
             ))]
             {
+                if options.parallel_window_ticks.is_some() {
+                    let tracker = ram.code_tracker.clone();
+                    let domain = memory.shared().exclusive_domain();
+                    return Ok(Box::new(fujimod_emulator_cpu_unicorn::worker::spawn_mprofile_backend(move || {
+                        let cpu = fujimod_emulator_cpu_dynarmic::Core::new_with_code_tracker(model, tracker)?;
+                        cpu.enable_parallel_ram(domain);
+                        Ok(Box::new(cpu))
+                    })?));
+                }
                 let cpu = fujimod_emulator_cpu_dynarmic::Core::new_with_code_tracker(
                     model,
                     ram.code_tracker.clone(),
@@ -312,6 +341,14 @@ impl Engines {
             ));
             #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             return Err("Hypervisor engine requires macOS ARM64".into());
+        }
+        #[cfg(not(target_os = "emscripten"))]
+        if options.parallel_window_ticks.is_some() {
+            return Ok(Box::new(fujimod_emulator_cpu_unicorn::worker::spawn_window_aprofile(
+                translation_cache_size_bytes,
+                memory.shared(),
+                ram.code_tracker.clone(),
+            )?));
         }
         #[cfg(not(target_os = "emscripten"))]
         if self.unicorn_workers {
@@ -610,7 +647,7 @@ impl Graph {
         {
             // Legacy worker cohorts retain their existing code coherence.
             // They do not report writes to the board tracker.
-            ram.all_code_writers_report &= !engines.unicorn_workers;
+            ram.all_code_writers_report &= !engines.unicorn_workers || options.parallel_window_ticks.is_some();
         }
         let memory = shared_memory.processor();
         let cpus = self
@@ -678,6 +715,7 @@ impl Graph {
                 }
             }
         }
+        board.parallel_window_ticks = options.parallel_window_ticks;
         board.translation_cache_size_bytes = translation_cache_size_bytes;
         board.state.borrow_mut().decoders = super::decoder::Decoders::new(self.decoders);
         board.mappings = self.mappings.clone();

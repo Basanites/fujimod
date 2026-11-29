@@ -1,0 +1,489 @@
+//! Fixed guest-time windows for thread-owned XP5 processors.
+use super::*;
+use fujimod_emulator_cpu::{
+    Clock, ExecutionError, MProfileAction, MProfileBatchCallback, MProfileObservation, Model,
+    RunStatus, RunToken, arm::thumb,
+};
+use std::time::Instant;
+
+struct MProfileContext<'a> {
+    state: &'a RefCell<State>,
+    cpu: &'a dyn Cpu,
+    core: usize,
+}
+
+unsafe fn mprofile_observe(
+    data: *mut c_void,
+    observation: MProfileObservation,
+) -> Result<MProfileAction, ExecutionError> {
+    let cx = unsafe { &*data.cast::<MProfileContext<'_>>() };
+    let mut state = cx.state.borrow_mut();
+    state.sync(cx.cpu, cx.core)?;
+    if state.scheduler_room(cx.core) == 0 || state.host_pause.get() || state.decoders.pending() {
+        return Ok(MProfileAction::Stop);
+    }
+    let pc = u64::from(match observation {
+        MProfileObservation::Instruction { pc, .. } | MProfileObservation::Recheck { pc } => pc,
+    });
+    let profile = state.mprofile[cx.core].as_mut().unwrap();
+    if profile.take_pending(cx.cpu, pc, false)? {
+        return Ok(MProfileAction::Stop);
+    }
+    let MProfileObservation::Instruction { first, .. } = observation else {
+        return Ok(MProfileAction::Execute);
+    };
+    if let Some(hint) = mprofile::window_hint(cx.cpu, pc, first)? {
+        state.hint(cx.core, hint);
+        return Ok(MProfileAction::Emulated);
+    }
+    match profile.before_instruction(cx.cpu, pc, first)? {
+        mprofile::Entry::Execute => Ok(MProfileAction::Execute),
+        entry => {
+            if matches!(entry, mprofile::Entry::Wait) {
+                state.waiting[cx.core] = true;
+            }
+            Ok(MProfileAction::Emulated)
+        }
+    }
+}
+
+impl Board {
+    pub(super) fn run_fixed_window(&self, end: u64, room: u64) -> Result<(), String> {
+        let started = Instant::now();
+        {
+            let mut state = self.state.borrow_mut();
+            let now = state.timeline.now();
+            let ratio = state.timeline.ratio();
+            let phase = state.timeline.phase();
+            let runnable = state
+                .released
+                .iter()
+                .zip(&state.waiting)
+                .filter(|(r, w)| **r && !**w)
+                .count();
+            let budget = ratio
+                .budget(now, phase, end)?
+                .min(room.div_ceil(runnable.max(1) as u64));
+            let mut epoch = interactive::Epoch::new(
+                self.cpus.len(),
+                Clock { now, phase, ratio },
+                budget,
+                fujimod_perf::EngineEndReason::OtherExit,
+            );
+            epoch.fixed_end = Some(end);
+            state.timeline.park(|_| false);
+            state.parallel = Some(epoch);
+        }
+        let result = self.run_window_processors();
+        let mut state = self.state.borrow_mut();
+        let epoch = state.parallel.take().unwrap();
+        state.active_slice = None;
+        state.code_run = RunCode::Unknown;
+        state.settled.clear();
+        result?;
+        state.apply_memory(&self.cpus)?;
+        state.finish_window(&self.cpus, end, epoch.dma)?;
+        self.interactive_windows
+            .set(self.interactive_windows.get().saturating_add(1));
+        self.interactive_host_duration_ns.set(
+            self.interactive_host_duration_ns
+                .get()
+                .saturating_add(started.elapsed().as_nanos()),
+        );
+        Ok(())
+    }
+
+    fn start_window_processor(
+        &self,
+        core: usize,
+        mprofile: Option<&MProfileContext<'_>>,
+        budget: u64,
+        clock: Clock,
+    ) -> Result<RunToken, String> {
+        let cpu = &*self.cpus[core];
+        if cpu.features().guest_clock {
+            cpu.set_guest_clock(clock)?;
+        }
+        let pc = scalar(cpu, Register::Pc)?;
+        let request = Run {
+            begin: if mprofile.is_some() { pc | 1 } else { pc },
+            until: None,
+            watchdog_us: 0,
+            instructions: Some(
+                budget
+                    .try_into()
+                    .map_err(|_| "window instruction limit overflow")?,
+            ),
+        };
+        if let Some(cx) = mprofile {
+            // This context is owned by run_window_processors until every token is joined.
+            let observe = MProfileBatchCallback {
+                observe: mprofile_observe,
+                data: (cx as *const MProfileContext<'_>).cast_mut().cast(),
+            };
+            unsafe { cpu.start_mprofile_batch(request, observe) }.map_err(|e| e.to_string())
+        } else {
+            cpu.start_run(request).map_err(|e| e.to_string())
+        }
+    }
+
+    fn run_window_processors(&self) -> Result<(), String> {
+        let contexts: Vec<_> = self
+            .cpus
+            .iter()
+            .enumerate()
+            .map(|(core, cpu)| {
+                (cpu.model() == Model::CortexM4).then_some(MProfileContext {
+                    state: &self.state,
+                    cpu: &**cpu,
+                    core,
+                })
+            })
+            .collect();
+        // Architectural reset can restore RAM or registers and is completed
+        // before any worker starts.
+        let mut completed = {
+            let mut state = self.state.borrow_mut();
+            for cx in contexts.iter().flatten() {
+                if !state.released[cx.core] {
+                    continue;
+                }
+                if state.mprofile[cx.core].as_ref().unwrap().needs_reset {
+                    cx.cpu.restore(
+                        state.reset_contexts[cx.core]
+                            .as_deref()
+                            .ok_or("missing M-profile reset context")?,
+                    )?;
+                    state.mprofile[cx.core].as_mut().unwrap().reset(cx.cpu)?;
+                }
+                let pc = scalar(cx.cpu, Register::Pc)?;
+                if state.mprofile[cx.core]
+                    .as_mut()
+                    .unwrap()
+                    .take_pending(cx.cpu, pc, false)?
+                {
+                    state.waiting[cx.core] = false;
+                }
+            }
+            state
+                .released
+                .iter()
+                .zip(&state.waiting)
+                .map(|(&released, &waiting)| !released || waiting)
+                .collect::<Vec<_>>()
+        };
+        let mut runs = vec![None; self.cpus.len()];
+        let mut failure = None;
+        let mut stopping = false;
+        loop {
+            let generation = self.run_wakeup.generation();
+            let should_stop = failure.is_some() || {
+                let state = self.state.borrow();
+                self.host_pause.get()
+                    || state.error.is_some()
+                    || state.decoders.pending()
+                    || state.continuation.borrow().fired
+            };
+            if should_stop && !stopping {
+                stopping = true;
+                for (cpu, &run) in self.cpus.iter().zip(&runs) {
+                    if let Some(token) = run
+                        && let Err(error) = cpu.request_pause(token)
+                    {
+                        failure.get_or_insert_with(|| error.to_string());
+                    }
+                }
+            }
+
+            let mut made_progress = false;
+            for (core, run) in runs.iter_mut().enumerate() {
+                let cpu = &*self.cpus[core];
+                if let Some(token) = *run {
+                    let result = match cpu.poll_run(token) {
+                        Ok(RunStatus::Running) => continue,
+                        Ok(RunStatus::CallbackPending) => {
+                            let result = if stopping || failure.is_some() {
+                                cpu.cancel_pending_callback(token)
+                            } else {
+                                cpu.service_pending_callback(token)
+                            };
+                            if let Err(error) = result {
+                                failure.get_or_insert_with(|| error.to_string());
+                            }
+                            made_progress = true;
+                            continue;
+                        }
+                        Ok(RunStatus::Complete(result)) => result,
+                        Err(error) => Err(error),
+                    };
+                    *run = None;
+                    made_progress = true;
+                    let mut state = self.state.borrow_mut();
+                    let result = state.sync(cpu, core).and_then(|()| match result {
+                        Ok(Exit::Stopped) => Ok(()),
+                        Ok(Exit::MProfileExceptionReturn(target)) if contexts[core].is_some() => {
+                            state.mprofile[core]
+                                .as_mut()
+                                .unwrap()
+                                .exception_return(cpu, target)
+                        }
+                        Ok(Exit::Trap(trap))
+                            if contexts[core].is_some()
+                                && matches!(trap.syndrome, thumb::INVSTATE | thumb::NOCP) =>
+                        {
+                            state.mprofile[core].as_mut().unwrap().usage_fault(
+                                cpu,
+                                trap.syndrome as u32,
+                                trap.virtual_address as u32,
+                            )
+                        }
+                        Ok(exit) => state.finish_exit(cpu, core, scalar(cpu, Register::Pc)?, exit),
+                        Err(error) => {
+                            let pc = scalar(cpu, Register::Pc)?;
+                            Err(format!("CPU{core} at {pc:#x}: {error}"))
+                        }
+                    });
+                    if let Err(error) = result {
+                        failure.get_or_insert(error);
+                    }
+                    if failure.is_none() && !stopping && cpu.model() == Model::ArmV8A {
+                        if let Err(error) = state
+                            .deliver_processor_security(cpu, core)
+                            .and_then(|()| state.publish_window_pins(&self.cpus))
+                        {
+                            failure = Some(error);
+                        }
+                    }
+                }
+                if stopping || failure.is_some() || completed[core] {
+                    continue;
+                }
+                let mut state = self.state.borrow_mut();
+                let epoch = state.parallel.as_ref().unwrap();
+                let budget = epoch.room(core);
+                if !state.released[core] || state.waiting[core] || budget == 0 {
+                    completed[core] = true;
+                    continue;
+                }
+                let clock = match epoch.clock(core) {
+                    Ok(clock) => clock,
+                    Err(error) => {
+                        failure = Some(error);
+                        continue;
+                    }
+                };
+                state.accounted[core] = 0;
+                drop(state);
+                match self.start_window_processor(core, contexts[core].as_ref(), budget, clock) {
+                    Ok(token) => {
+                        *run = Some(token);
+                        made_progress = true;
+                    }
+                    Err(error) => failure = Some(error),
+                }
+            }
+            if runs.iter().all(Option::is_none) {
+                let error = self.state.borrow_mut().error.take();
+                return failure.or(error).map_or(Ok(()), Err);
+            }
+            if !made_progress {
+                self.run_wakeup.wait_for_change(generation);
+            }
+        }
+    }
+}
+
+impl State {
+    pub(super) fn window_tick(&self, core: usize) -> Result<Option<u64>, String> {
+        self.parallel
+            .as_ref()
+            .and_then(|epoch| epoch.fixed_end.map(|end| (epoch, end)))
+            .map(|(epoch, end)| epoch.clock(core).map(|clock| clock.now.min(end)))
+            .transpose()
+    }
+
+    pub(super) fn window_access(
+        &mut self,
+        cpus: &[Rc<dyn Cpu>],
+        core: usize,
+        address: u64,
+        size: u8,
+        value: Option<u64>,
+        tick: u64,
+    ) -> Result<u64, String> {
+        if let Some(profile) = self.mprofile[core].as_mut()
+            && (0xe000_0000..0xe010_0000).contains(&address)
+        {
+            return profile.access(&*cpus[core], address, size, value, tick);
+        }
+        if let Some(gic) = self.interrupts.as_mut()
+            && let Some(result) = gic.access(core, address, size, value)
+        {
+            let result = result?;
+            self.publish_window_pins(cpus)?;
+            return Ok(result);
+        }
+        let pc = scalar(&*cpus[core], Register::Pc)?;
+        self.memory_access = value.is_some();
+        let result = self.with_host_at(cpus, Some((core, tick)), |bus, host| {
+            bus.access(host, core, pc, address, size, value)
+        });
+        self.memory_access = false;
+        self.publish_window_pins(cpus)?;
+        result
+    }
+
+    pub(super) fn publish_window_pins(&mut self, cpus: &[Rc<dyn Cpu>]) -> Result<(), String> {
+        let Some(g) = self.interrupts.as_ref() else {
+            return Ok(());
+        };
+        for (core, cpu) in cpus.iter().enumerate().take(g.cores) {
+            let pins = g.gic.pins(core)?;
+            if pins != self.pins[core] {
+                cpu.set_interrupt(Interrupt::Irq, pins.0)?;
+                cpu.set_interrupt(Interrupt::Fiq, pins.1)?;
+                self.pins[core] = pins;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_window(
+        &mut self,
+        cpus: &[Rc<dyn Cpu>],
+        end: u64,
+        mut dma: Vec<(u64, u64, Vec<u8>)>,
+    ) -> Result<(), String> {
+        use fujimod_emulator_devices::Host;
+        dma.sort_by_key(|(at, _, _)| *at);
+        self.refresh_deadlines()?;
+        self.refresh_processors()?;
+        for (at, address, bytes) in dma {
+            self.advance_devices(cpus, at.min(end).max(self.timeline.now()))?;
+            self.with_host(cpus, |_, host| host.ram_write(address, &bytes))?;
+        }
+        self.advance_devices(cpus, end)?;
+        self.push_pins(cpus)?;
+        Ok(())
+    }
+
+    fn advance_devices(&mut self, cpus: &[Rc<dyn Cpu>], end: u64) -> Result<(), String> {
+        self.due(cpus)?;
+        while self.timeline.now() < end {
+            self.timeline.advance_waiting(true, Some(end))?;
+            self.due(cpus)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, not(target_os = "emscripten")))]
+mod tests {
+    use super::*;
+    use fujimod_catalog_configuration::RunEngine;
+    use fujimod_emulator_devices::{Cx, Device};
+    use std::sync::{Arc, Mutex};
+
+    struct Probe(Arc<Mutex<Vec<u64>>>);
+    impl Device for Probe {
+        fn name(&self) -> &'static str {
+            "window-probe"
+        }
+        fn read(&mut self, cx: &mut Cx<'_>, _: u64, _: u8) -> u64 {
+            cx.unmodeled();
+            0
+        }
+        fn write(&mut self, cx: &mut Cx<'_>, _: u64, _: u8, _: u64) {
+            self.0.lock().unwrap().push(cx.now());
+            cx.schedule(cx.now() + 20, 1);
+            cx.schedule(cx.now() + 10, 2);
+            if let Err(error) = cx.ram_write(0x5000, &[7]) {
+                cx.fail(error);
+            }
+        }
+        fn event(&mut self, cx: &mut Cx<'_>, token: u64) {
+            let mut observed = [0];
+            if let Err(error) = cx.ram_read(0x5000, &mut observed) {
+                cx.fail(error);
+            }
+            assert_eq!(observed, [7]);
+            self.0.lock().unwrap().extend([cx.now(), token]);
+        }
+    }
+
+    #[test]
+    fn fixed_window_uses_accessor_time_and_drains_events_in_time_order() {
+        use factory::{Graph, MemoryMap, Options, Peripheral, Processor, Ram};
+        const PORT: u64 = 0x8000;
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let mut bus = Bus::new(bus::Mode::Strict);
+        bus.register(PORT, 4096, Box::new(Probe(samples.clone())))
+            .unwrap();
+        let mut board = Graph {
+            processors: (0..2)
+                .map(|_| Processor {
+                    model: Model::ArmV8A,
+                    cpu_backend: Default::default(),
+                    registers: vec![],
+                    released: true,
+                    parked_until_sgi: false,
+                    mprofile: None,
+                    rprofile: None,
+                })
+                .collect(),
+            ram: vec![Ram {
+                base: 0x4000,
+                size: 0x4000,
+            }],
+            dma_mappings: vec![memory::BusMapping::ram(0x4000, 0x4000)],
+            mappings: (0..2)
+                .map(|core| MemoryMap {
+                    core,
+                    address: 0x4000,
+                    physical: 0x4000,
+                    size: 0x4000,
+                    permissions: 7,
+                })
+                .collect(),
+            peripherals: vec![Peripheral {
+                core: 0,
+                address: PORT,
+                physical: PORT,
+                size: 0x4000,
+            }],
+            decoders: vec![],
+            instructions_per_tick: fujimod_emulator_cpu::timeline::Ratio::new(1, 1).unwrap(),
+        }
+        .build(
+            Options::new(RunEngine::Unicorn)
+                .with_translation_cache_size_bytes(1 << 20)
+                .with_parallel_windows(100)
+                .unwrap(),
+            bus,
+            None,
+        )
+        .unwrap();
+        board
+            .set_execution_policy(ExecutionPolicy::Interactive)
+            .unwrap();
+        for (core, address, words) in [
+            (0, 0x4000, &[0xd503_201fu32, 0xb900_0020, 0xd503_207f][..]), // nop; str w0,[x1]; wfi
+            (1, 0x4100, &[0xd503_207f][..]),                              // wfi
+        ] {
+            let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            board.write_physical(address, &bytes).unwrap();
+            set(board.cpu(core).unwrap(), Register::Pc, address).unwrap();
+        }
+        set(board.cpu(0).unwrap(), Register::X(1), PORT).unwrap();
+        board.run_until(100, 8).unwrap();
+        let samples = samples.lock().unwrap();
+        assert!((1..=3).contains(&samples[0]));
+        assert_eq!(
+            *samples,
+            [samples[0], samples[0] + 10, 2, samples[0] + 20, 1]
+        );
+        assert_eq!(board.now(), 100);
+        assert_eq!(board.instruction_counts(), [3, 1]);
+        assert_eq!(board.interactive_window_count(), 1);
+    }
+}

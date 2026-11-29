@@ -400,6 +400,7 @@ impl RunHost {
             output: Some(run_directory.clone()),
             mode,
             quantum: quantum_override.or_else(|| interactive_quantum(policy)),
+            execution_policy: policy,
             camera_settings,
             flash_seeds: Vec::new(),
         };

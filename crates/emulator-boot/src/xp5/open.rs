@@ -758,6 +758,7 @@ pub(crate) fn open_from(
     loader_cards: &[super::loader_card::LoaderCard],
     profile: Option<&super::profile::Placed>,
     flash_seeds: &[(u64, std::path::PathBuf)],
+    execution_policy: fujimod_emulator_cpu::ExecutionPolicy,
 ) -> Result<Opened, String> {
     let mask_rom = rom.is_some_and(|start| matches!(start.entry, Entry::MaskRom(_)));
     let rom_state;
@@ -1360,7 +1361,7 @@ pub(crate) fn open_from(
             .and_then(|options| options.front_dial.as_ref())
             .map(encoder),
     };
-    let (mut session, mut inputs) = xp5_boot::open(xp5_boot::OpenOptions {
+    let (mut session, mut inputs) = xp5_boot::open_with_policy(xp5_boot::OpenOptions {
         definition,
         mode,
         processors: execution,
@@ -1372,7 +1373,7 @@ pub(crate) fn open_from(
         aprofile,
         images,
         scene,
-    })?;
+    }, execution_policy, ticks_per_second)?;
     if let Some((options, names)) = panel {
         fujimod_emulator_xp5_board::panel::connect(
             &mut session,

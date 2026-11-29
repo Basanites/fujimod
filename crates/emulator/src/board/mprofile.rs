@@ -16,6 +16,25 @@ pub struct Config {
     pub board_ticks_per_second: u64,
     pub vector_base: u32,
 }
+/// Retire event hints that need the fixed-window scheduler's event register.
+pub(super) fn window_hint(
+    cpu: &dyn Cpu, pc: u64, first: u16,
+) -> Result<Option<fujimod_emulator_cpu::Hint>, String> {
+    use fujimod_emulator_cpu::Hint;
+    let hint = match first {
+        0xbf20 => Hint::WaitForEvent,
+        0xbf40 => Hint::SendEvent,
+        _ => return Ok(None),
+    };
+    let cpsr = get(cpu, special(arm::Register::Cpsr))?;
+    if !arm::thumb::condition_passed(cpsr) {
+        return Ok(None);
+    }
+    set(cpu, special(arm::Register::Cpsr), arm::thumb::advance_it(cpsr))?;
+    set(cpu, Register::Pc, (pc as u32).wrapping_add(2) | 1)?;
+    Ok(Some(hint))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryView {
@@ -534,7 +553,7 @@ impl Profile {
         self.before_instruction(cpu, pc, word)
     }
 
-    fn take_pending(&mut self, cpu: &dyn Cpu, pc: u64, idle: bool) -> Result<bool, String> {
+    pub(super) fn take_pending(&mut self, cpu: &dyn Cpu, pc: u64, idle: bool) -> Result<bool, String> {
         self.ready = !idle && self.pending();
         // Without a ready exception the mask registers cannot select one.
         if self.ready
@@ -554,7 +573,7 @@ impl Profile {
         Ok(false)
     }
 
-    fn before_instruction(&mut self, cpu: &dyn Cpu, pc: u64, word: u16) -> Result<Entry, String> {
+    pub(super) fn before_instruction(&mut self, cpu: &dyn Cpu, pc: u64, word: u16) -> Result<Entry, String> {
         // Only the encodings handled below need the condition state; every
         // other instruction executes natively whether or not it passes.
         if !super::mprofile_blocks::observed(word) {

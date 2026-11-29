@@ -2617,6 +2617,25 @@ fn validate_images(graph: &factory::Graph, images: &[MemoryImage]) -> Result<(),
 pub fn open(
     options: OpenOptions,
 ) -> Result<(fujimod_emulator_session::Session, crate::session::Inputs), String> {
+    open_with_policy(options, fujimod_emulator_cpu::ExecutionPolicy::Exact, 0)
+}
+
+/// Open with the startup execution policy so the board can select its CPU owners.
+pub fn open_with_policy(
+    options: OpenOptions,
+    policy: fujimod_emulator_cpu::ExecutionPolicy,
+    ticks_per_second: u64,
+) -> Result<(fujimod_emulator_session::Session, crate::session::Inputs), String> {
+    let mut factory_options = factory::Options::new(options.engine);
+    let parallel_windows = policy == fujimod_emulator_cpu::ExecutionPolicy::Interactive
+        && std::env::var("FUJIMOD_XP5_PARALLEL_WINDOWS").as_deref() == Ok("1");
+    if parallel_windows {
+        let width = ticks_per_second / 10_000;
+        if width == 0 {
+            return Err("board clock cannot represent 100 microseconds".into());
+        }
+        factory_options = factory_options.with_parallel_windows(width)?;
+    }
     validate_images(&options.processors, &options.images)?;
     options.processors.validate()?;
     let assembly = assemble_devices(
@@ -2626,10 +2645,13 @@ pub fn open(
         options.mode,
     )?;
     let mut board = options.processors.build(
-        factory::Options::new(options.engine),
+        factory_options,
         assembly.bus,
         options.interrupts,
     )?;
+    if parallel_windows {
+        board.set_execution_policy(policy)?;
+    }
     for (core, profile) in options.aprofile {
         board.configure_aprofile(core, profile)?;
     }

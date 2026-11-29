@@ -980,6 +980,7 @@ pub fn open_request(resolved: ResolvedConfiguration, request: Request) -> Result
                 output: None,
                 mode: discovery_mode(request.discovery),
                 quantum: None,
+                execution_policy: fujimod_emulator_cpu::ExecutionPolicy::Exact,
                 camera_settings: Default::default(),
                 flash_seeds: Vec::new(),
             }),

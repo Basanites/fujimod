@@ -587,6 +587,20 @@ impl Memory {
         self.observe_transfer("model-bus-read", address, bytes.len());
         Ok(())
     }
+    /// Read the live backing during a hosted window. Device reads never
+    /// write a cached snapshot back into shared RAM.
+    pub(super) fn read_dma_concurrent(&self, address: u64, bytes: &mut [u8]) -> Result<(), String> {
+        let mut offset = 0;
+        for chunk in self.chunks(address, bytes.len(), Access::Read)? {
+            let (_, pointer, count) = chunk?;
+            unsafe {
+                fujimod_emulator_cpu::memory::read_shared(pointer.as_ptr(), &mut bytes[offset..offset + count]);
+            }
+            offset += count;
+        }
+        self.observe_transfer("model-bus-read", address, bytes.len());
+        Ok(())
+    }
     fn write(
         &self,
         cpus: &[Rc<dyn Cpu>],

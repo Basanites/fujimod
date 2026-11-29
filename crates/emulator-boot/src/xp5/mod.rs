@@ -36,6 +36,7 @@ pub struct Startup {
     pub output: Option<PathBuf>,
     pub mode: Mode,
     pub quantum: Option<usize>,
+    pub execution_policy: fujimod_emulator_cpu::ExecutionPolicy,
     /// Named camera settings (`setup=done`, `language=en`) the loader start boots with, from
     /// the user profile the firmware's settings layout locates. Empty: the flash as installed.
     pub camera_settings: BTreeMap<String, String>,
@@ -76,6 +77,7 @@ pub(super) fn open_startup(
         output: run_directory,
         mode,
         quantum: quantum_override,
+        execution_policy,
         camera_settings,
         flash_seeds,
     } = startup;
@@ -200,6 +202,7 @@ pub(super) fn open_startup(
         &loader,
         profile.as_ref(),
         &flash_seeds,
+        execution_policy,
     )?;
     let card_write_back = loader
         .into_iter()

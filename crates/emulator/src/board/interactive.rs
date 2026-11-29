@@ -14,9 +14,11 @@ pub(super) struct Epoch {
     boundary: fujimod_perf::EngineEndReason,
     progress: Vec<u64>,
     advanced: u64,
+    pub(super) fixed_end: Option<u64>,
+    pub(super) dma: Vec<(u64, u64, Vec<u8>)>,
 }
 impl Epoch {
-    fn new(
+    pub(super) fn new(
         cores: usize,
         clock: Clock,
         limit: u64,
@@ -28,6 +30,8 @@ impl Epoch {
             boundary,
             progress: vec![0; cores],
             advanced: 0,
+            fixed_end: None,
+            dma: Vec::new(),
         }
     }
     pub(super) fn constrain(
@@ -80,7 +84,7 @@ impl Epoch {
     pub(super) fn open(&self, cores: &[usize]) -> bool {
         cores.iter().all(|&core| self.room(core) > 0)
     }
-    fn clock(&self, core: usize) -> Result<Clock, String> {
+    pub(super) fn clock(&self, core: usize) -> Result<Clock, String> {
         self.clock.after(self.progress[core])
     }
     pub(super) fn advance(&mut self, core: usize, delta: u64) -> Result<u64, String> {
@@ -119,6 +123,9 @@ impl State {
             .as_mut()
             .ok_or("no concurrent execution epoch")?;
         let elapsed = epoch.advance(core, delta)?;
+        if epoch.fixed_end.is_some() {
+            return Ok(());
+        }
         let boundary = self.timeline.ratio().budget(
             self.timeline.now(),
             self.timeline.phase(),
