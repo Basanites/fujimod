@@ -22,6 +22,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 #[path = "rprofile/worker/durable.rs"]
 mod durable;
 
@@ -881,6 +882,27 @@ struct WorkerLoop {
     wakeup: RefCell<Option<RunWakeup>>,
     shutdown: Cell<bool>,
 }
+
+fn receive_command(commands: &Receiver<Message>, after_window: bool) -> Option<Message> {
+    if after_window {
+        // The next dispatch can arrive shortly after this worker publishes
+        // its stop. Use a bounded poll before blocking on the channel.
+        let until = Instant::now() + Duration::from_micros(32);
+        loop {
+            for _ in 0..32 {
+                match commands.try_recv() {
+                    Ok(message) => return Some(message),
+                    Err(mpsc::TryRecvError::Disconnected) => return None,
+                    Err(mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
+                }
+            }
+            if Instant::now() >= until {
+                break;
+            }
+        }
+    }
+    commands.recv().ok()
+}
 fn read_scalar(cpu: &dyn Cpu, register: Register) -> Option<u64> {
     let mut bytes = [0; 8];
     match cpu.read_register(register, &mut bytes).ok()? {
@@ -1306,16 +1328,20 @@ fn serve(
     {
         return;
     }
+    let mut after_window = false;
     loop {
-        let message = match context.commands.borrow_mut().recv() {
-            Ok(message) => message,
-            Err(_) => break,
+        let Some(message) =
+            receive_command(&context.commands.borrow(), std::mem::take(&mut after_window))
+        else {
+            break;
         };
         match message {
             Message::Request { operation, reply } => {
                 let _ = reply.send(dispatch(&context, &engine, operation));
             }
             Message::Run { id, request, mode, clock } => {
+                after_window = clock.is_some()
+                    && (windowed_aprofile || matches!(mode, RunMode::MProfileLocal(_)));
                 context.callback_error.borrow_mut().take();
                 let prepare_clock = clock.map_or(Ok(()), |clock| {
                     cpu.set_guest_clock(clock)?;
