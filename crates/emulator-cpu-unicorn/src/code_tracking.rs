@@ -42,6 +42,12 @@ impl Core {
 }
 
 impl CodeTracking {
+    pub(super) fn needs_service(&self) -> bool {
+        self.concurrent
+            && (self.seen_watches.get() != self.tracker.watch_revision()
+                || self.invalidations.borrow().pending())
+    }
+
     pub(super) fn before_run(&self, cpu: &Core) -> Result<(), String> {
         let watches = self.tracker.watch_revision();
         if self.seen_watches.get() != watches {
@@ -78,8 +84,19 @@ unsafe extern "C" fn watched(data: *mut c_void, backing: *const u8, size: usize)
 
 unsafe extern "C" fn translated(data: *mut c_void, backing: *const u8, size: usize) -> bool {
     let tracking = unsafe { &*data.cast::<CodeTracking>() };
-    // The native engine provides the backing span used by the translation.
-    let bytes = unsafe { std::slice::from_raw_parts(backing, size) };
+    // During a hosted window a peer can write the backing. Take a live
+    // snapshot for the tracker without borrowing shared RAM as a slice.
+    let snapshot;
+    let bytes = if tracking.concurrent {
+        snapshot = {
+            let mut bytes = vec![0; size];
+            unsafe { fujimod_emulator_cpu::memory::read_shared(backing.cast_mut(), &mut bytes) };
+            bytes
+        };
+        &snapshot[..]
+    } else {
+        unsafe { std::slice::from_raw_parts(backing, size) }
+    };
     let Some(revision) = tracking.tracker.watch_bytes(backing, bytes) else {
         return false;
     };

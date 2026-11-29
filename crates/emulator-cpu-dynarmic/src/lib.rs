@@ -321,6 +321,12 @@ impl CoreShared {
         }
     }
 
+    fn load_ram_word(&self, pointer: *const [u8; 4]) -> [u8; 4] {
+        let mut bytes = [0; 4];
+        unsafe { self.load_ram(pointer.cast_mut().cast(), &mut bytes) };
+        bytes
+    }
+
     unsafe fn store_ram(&self, pointer: *mut u8, bytes: &[u8], tracked: bool) {
         if self.parallel_ram.get() {
             unsafe { memory::write_shared(pointer, bytes) };
@@ -481,7 +487,7 @@ impl CoreShared {
                 ));
             };
             let pointer = unsafe { ptr.as_ptr().add(offset).cast::<[u8; 4]>() };
-            let value = u32::from_le_bytes(unsafe { pointer.read() });
+            let value = u32::from_le_bytes(self.load_ram_word(pointer));
             descriptor(pointer, value);
             Ok(value)
         })
@@ -492,7 +498,7 @@ impl CoreShared {
     }
 
     fn watch_code_backing(&self, pointer: *const u8) {
-        let bytes = unsafe { pointer.cast::<[u8; 4]>().read() };
+        let bytes = self.load_ram_word(pointer.cast());
         let Some(revision) = self.code_tracker.watch_bytes(pointer, &bytes) else {
             return;
         };
@@ -637,9 +643,7 @@ impl CoreShared {
                 self.watch_compiled_descriptor(descriptor, address);
             }
             self.watch_compiled_word(pointer, address);
-            return Ok(Ok(u32::from_le_bytes(unsafe {
-                pointer.cast::<[u8; 4]>().read()
-            })));
+            return Ok(Ok(u32::from_le_bytes(self.load_ram_word(pointer.cast()))));
         }
         let physical = match self.walk_descriptors(address, Access::Fetch, |p, _| {
             if compiled {
@@ -669,7 +673,7 @@ impl CoreShared {
         if compiled {
             self.watch_compiled_word(pointer, address);
         }
-        let bytes = unsafe { pointer.cast::<[u8; 4]>().read() };
+        let bytes = self.load_ram_word(pointer.cast());
         Ok(Ok(u32::from_le_bytes(bytes)))
     }
 
@@ -917,7 +921,7 @@ impl CoreShared {
                 .descriptors
                 .into_iter()
                 .flatten()
-                .all(|(pointer, value)| u32::from_le_bytes(unsafe { pointer.read() }) == value)
+                .all(|(pointer, value)| u32::from_le_bytes(self.load_ram_word(pointer)) == value)
             && let Some(prepared) = cached.prepare(offset, len, access)
         {
             return Some((cached, prepared));
@@ -947,9 +951,7 @@ impl CoreShared {
 
     fn fetch_with_cached_page(&self, address: u32) -> Result<Result<u32, u32>, String> {
         if let Some(NativeAccess::Ram(pointer, _)) = self.native_access(address, 4, Access::Fetch) {
-            Ok(Ok(u32::from_le_bytes(unsafe {
-                pointer.cast::<[u8; 4]>().read()
-            })))
+            Ok(Ok(u32::from_le_bytes(self.load_ram_word(pointer.cast()))))
         } else {
             self.fetch(address)
         }
@@ -970,7 +972,7 @@ impl CoreShared {
                 .descriptors
                 .iter()
                 .flatten()
-                .all(|&(pointer, value)| u32::from_le_bytes(unsafe { pointer.read() }) == value)
+                .all(|&(pointer, value)| u32::from_le_bytes(self.load_ram_word(pointer)) == value)
         {
             return None;
         }
@@ -1900,11 +1902,7 @@ impl Cpu for Core {
                     let offset = (address - base) as usize;
                     if offset + bytes.len() <= *m_bytes {
                         unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                ptr.as_ptr().add(offset),
-                                bytes.as_mut_ptr(),
-                                bytes.len(),
-                            );
+                            self.shared.load_ram(ptr.as_ptr().add(offset), bytes);
                         }
                         return Ok(());
                     }
@@ -1962,11 +1960,7 @@ impl Cpu for Core {
                 return Err(format!("Dynarmic virtual access denied at {address:#x}"));
             }
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    ptr.as_ptr().add(offset),
-                    chunk.as_mut_ptr(),
-                    chunk.len(),
-                );
+                self.shared.load_ram(ptr.as_ptr().add(offset), chunk);
             }
             address += chunk.len() as u64;
             bytes = remaining;

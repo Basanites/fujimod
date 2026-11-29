@@ -253,6 +253,7 @@ impl Engines {
         if options.parallel_window_ticks.is_some()
             && (options.engine != RunEngine::Unicorn
                 || cfg!(target_os = "emscripten")
+                || !cfg!(any(target_arch = "aarch64", target_arch = "x86_64"))
                 || !graph.processors.iter().all(|p| matches!(p.model, Model::ArmV8A | Model::CortexM4))
                 || graph.processors.iter().any(|p| p.model == Model::CortexM4
                     && p.cpu_backend != RunCpuBackend::Dynarmic))

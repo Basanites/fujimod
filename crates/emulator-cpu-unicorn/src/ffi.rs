@@ -328,6 +328,7 @@ mod linked {
             permissions: u32,
             backing: *mut c_void,
         ) -> Error;
+        pub(crate) fn uc_embedder_watch_all_stores(engine: Engine, enabled: bool) -> Error;
         fn uc_embedder_set_write_hook_pc_sync(engine: Engine, enabled: bool) -> Error;
         fn uc_embedder_set_page_hooks(engine: Engine, enabled: bool) -> Error;
         fn uc_embedder_observe_backings(
@@ -422,5 +423,5 @@ mod linked {
 
 pub(super) use linked::{
     uc_embedder_invalidate_backing, uc_embedder_set_a64_exclusive, uc_embedder_set_code_tracking,
-    uc_embedder_sync_code_tracking,
+    uc_embedder_sync_code_tracking, uc_embedder_watch_all_stores,
 };

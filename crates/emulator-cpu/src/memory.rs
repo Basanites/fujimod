@@ -151,29 +151,117 @@ impl Drop for Backing {
     }
 }
 
+// Native CPUs can issue differently sized overlapping guest accesses. Keep
+// those transfers in host instructions so they never create overlapping
+// typed Rust borrows or atomics. The compiler sees side effects on RAM.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+mod guest_transfers {
+    use std::arch::asm;
+
+    #[inline]
+    pub unsafe fn load(pointer: *const u8, width: usize) -> u64 {
+        let value: u64;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            match width {
+                1 => {
+                    asm!("ldrb {value:w}, [{pointer}]", value = out(reg) value, pointer = in(reg) pointer, options(nostack, preserves_flags))
+                }
+                2 => {
+                    asm!("ldrh {value:w}, [{pointer}]", value = out(reg) value, pointer = in(reg) pointer, options(nostack, preserves_flags))
+                }
+                4 => {
+                    asm!("ldr {value:w}, [{pointer}]", value = out(reg) value, pointer = in(reg) pointer, options(nostack, preserves_flags))
+                }
+                _ => {
+                    asm!("ldr {value:x}, [{pointer}]", value = out(reg) value, pointer = in(reg) pointer, options(nostack, preserves_flags))
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            match width {
+                1 => {
+                    asm!("movzx {value:e}, byte ptr [{pointer}]", value = out(reg) value, pointer = in(reg) pointer, options(nostack, preserves_flags))
+                }
+                2 => {
+                    asm!("movzx {value:e}, word ptr [{pointer}]", value = out(reg) value, pointer = in(reg) pointer, options(nostack, preserves_flags))
+                }
+                4 => {
+                    asm!("mov {value:e}, dword ptr [{pointer}]", value = out(reg) value, pointer = in(reg) pointer, options(nostack, preserves_flags))
+                }
+                _ => {
+                    asm!("mov {value}, qword ptr [{pointer}]", value = out(reg) value, pointer = in(reg) pointer, options(nostack, preserves_flags))
+                }
+            }
+        }
+        value
+    }
+
+    #[inline]
+    pub unsafe fn store(pointer: *mut u8, width: usize, value: u64) {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            match width {
+                1 => {
+                    asm!("strb {value:w}, [{pointer}]", value = in(reg) value, pointer = in(reg) pointer, options(nostack, preserves_flags))
+                }
+                2 => {
+                    asm!("strh {value:w}, [{pointer}]", value = in(reg) value, pointer = in(reg) pointer, options(nostack, preserves_flags))
+                }
+                4 => {
+                    asm!("str {value:w}, [{pointer}]", value = in(reg) value, pointer = in(reg) pointer, options(nostack, preserves_flags))
+                }
+                _ => {
+                    asm!("str {value:x}, [{pointer}]", value = in(reg) value, pointer = in(reg) pointer, options(nostack, preserves_flags))
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            match width {
+                1 => {
+                    asm!("mov byte ptr [{pointer}], {value}", value = in(reg_byte) value as u8, pointer = in(reg) pointer, options(nostack, preserves_flags))
+                }
+                2 => {
+                    asm!("mov word ptr [{pointer}], {value:x}", value = in(reg) value, pointer = in(reg) pointer, options(nostack, preserves_flags))
+                }
+                4 => {
+                    asm!("mov dword ptr [{pointer}], {value:e}", value = in(reg) value, pointer = in(reg) pointer, options(nostack, preserves_flags))
+                }
+                _ => {
+                    asm!("mov qword ptr [{pointer}], {value}", value = in(reg) value, pointer = in(reg) pointer, options(nostack, preserves_flags))
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+mod guest_transfers {
+    pub unsafe fn load(_: *const u8, _: usize) -> u64 {
+        unreachable!("this host does not support concurrent guest RAM")
+    }
+    pub unsafe fn store(_: *mut u8, _: usize, _: u64) {
+        unreachable!("this host does not support concurrent guest RAM")
+    }
+}
+
 /// Load bytes from the live backing shared by native CPU workers. Aligned
-/// scalar transfers retain their width; split transfers never load or write
-/// bytes outside the requested range.
+/// scalar transfers retain their width. A bulk read is not a snapshot.
 ///
 /// # Safety
-/// The pointer must cover the given initialized, ordinary RAM range. The
-/// backing must remain mapped and all participating CPUs must use coherent
-/// host RAM accesses. Multi-access snapshots still require a board barrier.
-pub unsafe fn read_shared(pointer: *mut u8, out: &mut [u8]) {
-    use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::Relaxed};
-    macro_rules! load {
-        ($ty:ty) => {{
-            let value = unsafe { <$ty>::from_ptr(pointer.cast()).load(Relaxed) };
-            out.copy_from_slice(&value.to_ne_bytes());
-        }};
-    }
-    match out.len() {
-        8 if pointer.addr().is_multiple_of(8) => load!(AtomicU64),
-        4 if pointer.addr().is_multiple_of(4) => load!(AtomicU32),
-        2 if pointer.addr().is_multiple_of(2) => load!(AtomicU16),
-        _ => for (index, byte) in out.iter_mut().enumerate() {
-            *byte = unsafe { AtomicU8::from_ptr(pointer.add(index)).load(Relaxed) };
-        },
+/// The pointer must cover the given initialized RAM range and remain mapped
+/// until the access completes.
+pub unsafe fn read_shared(pointer: *const u8, out: &mut [u8]) {
+    let width = out.len();
+    if matches!(width, 1 | 2 | 4 | 8) && pointer.addr().is_multiple_of(width) {
+        let value = unsafe { guest_transfers::load(pointer, width) };
+        out.copy_from_slice(&value.to_le_bytes()[..width]);
+    } else {
+        for (index, byte) in out.iter_mut().enumerate() {
+            *byte = unsafe { guest_transfers::load(pointer.add(index), 1) } as u8;
+        }
     }
 }
 
@@ -183,19 +271,14 @@ pub unsafe fn read_shared(pointer: *mut u8, out: &mut [u8]) {
 /// The pointer must cover writable RAM and satisfy the same lifetime and
 /// access requirements as [read_shared].
 pub unsafe fn write_shared(pointer: *mut u8, bytes: &[u8]) {
-    use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::Relaxed};
-    macro_rules! store {
-        ($atomic:ty, $value:ty) => {{
-            let value = <$value>::from_ne_bytes(bytes.try_into().unwrap());
-            unsafe { <$atomic>::from_ptr(pointer.cast()).store(value, Relaxed) };
-        }};
-    }
-    match bytes.len() {
-        8 if pointer.addr().is_multiple_of(8) => store!(AtomicU64, u64),
-        4 if pointer.addr().is_multiple_of(4) => store!(AtomicU32, u32),
-        2 if pointer.addr().is_multiple_of(2) => store!(AtomicU16, u16),
-        _ => for (index, &byte) in bytes.iter().enumerate() {
-            unsafe { AtomicU8::from_ptr(pointer.add(index)).store(byte, Relaxed) };
-        },
+    let width = bytes.len();
+    if matches!(width, 1 | 2 | 4 | 8) && pointer.addr().is_multiple_of(width) {
+        let mut value = [0; 8];
+        value[..width].copy_from_slice(bytes);
+        unsafe { guest_transfers::store(pointer, width, u64::from_le_bytes(value)) };
+    } else {
+        for (index, &byte) in bytes.iter().enumerate() {
+            unsafe { guest_transfers::store(pointer.add(index), 1, u64::from(byte)) };
+        }
     }
 }

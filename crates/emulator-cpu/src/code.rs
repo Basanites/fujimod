@@ -159,6 +159,10 @@ impl Queue {
 pub struct Invalidations(Arc<Queue>);
 
 impl Invalidations {
+    pub fn pending(&self) -> bool {
+        self.0.pending.load(Acquire)
+    }
+
     /// Take this CPU's pending backing-word addresses. Returns `None` if
     /// there is no work, or `Some(false)` if a full cache flush is required.
     pub fn drain(&mut self, mut visit: impl FnMut(usize)) -> Option<bool> {

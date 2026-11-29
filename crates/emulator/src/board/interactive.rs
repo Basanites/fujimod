@@ -87,6 +87,10 @@ impl Epoch {
     pub(super) fn clock(&self, core: usize) -> Result<Clock, String> {
         self.clock.after(self.progress[core])
     }
+    pub(super) fn frontier(&self) -> Result<u64, String> {
+        Ok(self.clock.after(self.advanced)?.now)
+    }
+
     pub(super) fn advance(&mut self, core: usize, delta: u64) -> Result<u64, String> {
         self.progress[core] = self.progress[core]
             .checked_add(delta)

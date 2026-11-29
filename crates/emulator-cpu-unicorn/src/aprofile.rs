@@ -280,7 +280,11 @@ impl Core {
                 callback: written,
                 data,
             })?;
-            e.cpu.hook_watched(hook, e.pending_interrupts.is_none())?;
+            e.cpu.hook_watched(hook, true)?;
+            if e.pending_interrupts.is_some() {
+                e.cpu.check(crate::ffi::uc_embedder_watch_all_stores(e.cpu.raw, true))?;
+                e.cpu.precise_store_pc(false)?;
+            }
             // The translation filter above watches every page this
             // processor translates, and the shared memory watches it in
             // every alias and peer. Stores to other pages can then keep the
@@ -946,6 +950,10 @@ impl Execution {
         self.at_block.set(false);
         result
     }
+    fn tracking_pending(&self) -> bool {
+        self.cpu.code_tracking.as_ref().is_some_and(|tracking| tracking.needs_service())
+    }
+
     fn enter(&self, b: Block) -> Result<(), String> {
         if self.stopped.get() {
             return Ok(());
@@ -959,7 +967,9 @@ impl Execution {
             self.reset();
             return self.cpu.stop();
         }
-        if self.memory.flush_pending() && self.restart.get() != Some(b.address) {
+        if (self.memory.flush_pending() || self.tracking_pending())
+            && self.restart.get() != Some(b.address)
+        {
             self.reset();
             return self.cpu.stop();
         }

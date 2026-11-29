@@ -80,9 +80,19 @@ impl Board {
         state.active_slice = None;
         state.code_run = RunCode::Unknown;
         state.settled.clear();
+        let interrupted = result.is_err() || self.host_pause.get();
+        let end = if interrupted {
+            epoch.frontier()?.min(end)
+        } else {
+            end
+        };
+        // A callback can commit a DMA request before any core faults. Keep
+        // those effects even when the error ends this window early.
+        let settlement = state
+            .apply_memory(&self.cpus)
+            .and_then(|()| state.finish_window(&self.cpus, end, epoch.dma));
         result?;
-        state.apply_memory(&self.cpus)?;
-        state.finish_window(&self.cpus, end, epoch.dma)?;
+        settlement?;
         self.interactive_windows
             .set(self.interactive_windows.get().saturating_add(1));
         self.interactive_host_duration_ns.set(

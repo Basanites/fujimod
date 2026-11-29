@@ -413,7 +413,7 @@ impl Cpu for Core {
                 return Ok(exit);
             }
             if !e.stopped.get()
-                && (flush || e.restart.get().is_some())
+                && (flush || e.tracking_pending() || e.restart.get().is_some())
                 && e.count.get() < e.cap.get()
                 // Accepted shared translation maintenance must reach the
                 // owner before any internal retry.
