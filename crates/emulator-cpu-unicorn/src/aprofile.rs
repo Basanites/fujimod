@@ -1190,6 +1190,11 @@ impl Execution {
         Ok(())
     }
     fn device(&self, address: u64, bytes: usize) -> Result<(), String> {
+        let data = if self.pending_interrupts.is_some() {
+            (self as *const Self).cast_mut().cast()
+        } else {
+            std::ptr::null_mut()
+        };
         let hook = unsafe {
             self.cpu.install_hook(Hook::Memory {
                 range: HookRange::Inclusive {
@@ -1199,7 +1204,7 @@ impl Execution {
                 read: true,
                 write: true,
                 callback: device,
-                data: std::ptr::null_mut(),
+                data,
             })
         }?;
         self.devices.borrow_mut().insert(address, (bytes, hook));
@@ -1284,7 +1289,23 @@ unsafe fn exception(exception: arm::Exception, data: *mut c_void) {
         e.cpu.stop()
     })
 }
-unsafe fn device(_: Access, _: u64, _: i32, _: i64, _: *mut c_void) {}
+unsafe fn device(access: Access, _: u64, _: i32, _: i64, data: *mut c_void) {
+    if access != Access::Read || data.is_null() {
+        return;
+    }
+    // The hook lives on this execution's engine and runs before its MMIO
+    // callback. Native block admission can bypass the board's block hook,
+    // so clocked reads need a fresh tick at the actual access.
+    let execution = unsafe { &*data.cast::<Execution>() };
+    if execution.policy.get() == ExecutionPolicy::Interactive {
+        let tick = execution
+            .progress()
+            .zip(execution.clock.get())
+            .and_then(|(entries, clock)| clock.after(entries).ok())
+            .map(|clock| clock.now);
+        crate::GuestClockTickScope::publish(tick);
+    }
+}
 /// Host-only diagnostic: with `FUJIMOD_ACCESS_HISTOGRAM` set, count the
 /// stores that reach an A-profile processor's code-write hook by processor
 /// and 4 KiB page, and print the most frequent pages on request.

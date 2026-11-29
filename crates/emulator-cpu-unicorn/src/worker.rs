@@ -3144,6 +3144,55 @@ mod tests {
     }
 
     #[test]
+    fn window_fast_mmio_uses_clock_progress_in_native_blocks() {
+        unsafe fn unmodeled_read(_: u64, _: u32, _: *mut c_void) -> u64 {
+            u64::MAX
+        }
+        unsafe fn ignore_write(_: u64, _: u32, _: u64, _: *mut c_void) {}
+
+        let cpu = spawn_window_aprofile(
+            1 << 20,
+            SharedMemory::default(),
+            code::CodeTracker::default(),
+        )
+        .unwrap();
+        cpu.set_execution_policy(ExecutionPolicy::Interactive).unwrap();
+        cpu.map_zeroed(0x1000, 4096, 7).unwrap();
+        unsafe {
+            cpu.map_mmio_fast(
+                0x8000,
+                4096,
+                Mmio {
+                    read: unmodeled_read,
+                    write: ignore_write,
+                    data: std::ptr::null_mut(),
+                },
+                vec![FastMmioRead::clocked_u32(0, Arc::new(|tick| Some(tick as u32)))],
+            )
+            .unwrap();
+        }
+        cpu.write_register(Register::X(1), &0x8000u64.to_le_bytes()).unwrap();
+        // ldr w2,[x1]; b back
+        write_words(&cpu, 0x1000, &[0xb940_0022, 0x17ff_ffff]);
+        cpu.set_guest_clock(Clock {
+            now: 120,
+            phase: 0,
+            ratio: timeline::Ratio::new(1, 1).unwrap(),
+        })
+        .unwrap();
+        cpu.run(Run {
+            begin: 0x1000,
+            until: None,
+            watchdog_us: 0,
+            instructions: Some(1000),
+        })
+        .unwrap();
+        let tick = read_scalar(&cpu, Register::X(2)).unwrap();
+        assert!((1118..=1120).contains(&tick), "last MMIO tick was {tick}");
+        assert_eq!(cpu.callback_events.get(), 0);
+    }
+
+    #[test]
     fn four_a53_threads_keep_their_own_flags_in_shared_ram() {
         flag_rendezvous(false);
     }
