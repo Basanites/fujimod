@@ -3269,13 +3269,13 @@ mod tests {
         struct Port(thread::ThreadId);
         impl InterruptRegisterPort for Port {
             fn access(&self, register: u16, value: Option<u64>, el3: bool, non_secure: bool)
-                -> Result<u64, String>
+                -> Result<(u64, bool), String>
             {
                 assert_ne!(thread::current().id(), self.0);
                 assert!(!el3 && non_secure);
                 match register {
-                    0xc230 => { assert_eq!(value, None); Ok(0x1234) }
-                    0xc661 => { assert_eq!(value, Some(0x1234)); Ok(0) }
+                    0xc230 => { assert_eq!(value, None); Ok((0x1234, false)) }
+                    0xc661 => { assert_eq!(value, Some(0x1234)); Ok((0, true)) }
                     _ => panic!("register unexpectedly reached the worker"),
                 }
             }
@@ -3294,10 +3294,7 @@ mod tests {
         let run = |begin| cpu.run(Run { begin, until: None, watchdog_us: 0, instructions: Some(8) }).unwrap();
         assert!(matches!(run(0x1000), Exit::Stopped));
         assert_eq!(read_scalar(&cpu, Register::X(0)), Some(0x1234));
-        assert_eq!(cpu.instruction_progress(), Some(1));
-        assert_eq!(read_scalar(&cpu, Register::Pc), Some(0x1004));
-        assert!(matches!(run(0x1004), Exit::Stopped));
-        assert_eq!(cpu.instruction_progress(), Some(1));
+        assert_eq!(cpu.instruction_progress(), Some(2));
         assert_eq!(read_scalar(&cpu, Register::Pc), Some(0x1008));
         assert!(matches!(run(0x1008), Exit::BeforeInstruction(word) if word == sgi));
         assert_eq!(cpu.instruction_progress(), Some(0));

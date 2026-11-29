@@ -356,13 +356,14 @@ pub trait SharedMmio: Send + Sync {
 
 /// Interrupt-controller system registers accessed directly by their CPU worker.
 pub trait InterruptRegisterPort: Send + Sync {
+    /// Returns the value and whether the scheduler must reconsider software interrupt work.
     fn access(
         &self,
         register: u16,
         value: Option<u64>,
         el3: bool,
         non_secure: bool,
-    ) -> Result<u64, String>;
+    ) -> Result<(u64, bool), String>;
 }
 /// A device-published register value or bounded FIFO word that can be read
 /// directly by an execution backend. Clocked values are evaluated against an

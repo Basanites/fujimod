@@ -1156,15 +1156,17 @@ impl Execution {
             Some(self.scalar(Register::X(source))?)
         };
         let scr = Register::Arm64System(arm::SystemRegister::from_encoding(0xf088));
-        let result = port.access(register, value, pstate & 12 == 12, self.scalar(scr)? & 1 != 0)?;
+        let (result, changed) = port.access(register, value, pstate & 12 == 12, self.scalar(scr)? & 1 != 0)?;
         if read && source != 31 {
             self.cpu.write_register(Register::X(source), &result.to_le_bytes())?;
         }
         // Commit PC before a pause can replay this instruction. Reads and
         // writes can both have side effects in the interrupt controller.
-        self.cpu.write_register(Register::Pc, &address.wrapping_add(4).to_le_bytes())?;
-        self.exit.set(Some(Exit::Stopped));
-        self.cpu.stop()?;
+        self.cpu.check(unsafe { crate::ffi::uc_embedder_retire_a64_replacement(self.cpu.raw, address) })?;
+        if changed {
+            self.exit.set(Some(Exit::Stopped));
+            self.cpu.stop()?;
+        }
         Ok(true)
     }
     fn read_fast_counter(&self, word: u32) -> Result<bool, String> {
@@ -1429,6 +1431,55 @@ unsafe fn written(access: Access, address: u64, size: i32, value: i64, data: *mu
 mod interactive_tests {
     use super::*;
     use std::sync::{Arc, atomic::AtomicU32};
+
+    #[test]
+    fn a_pause_after_a_replacement_keeps_the_retired_pc() {
+        struct Replacement<'a> {
+            cpu: &'a RawCore,
+            result: Cell<Option<bool>>,
+        }
+        unsafe fn classify(_: *mut c_void, pc: u64, _: u32) -> Translation {
+            Translation {
+                instruction: if pc == 0x1000 {
+                    InstructionDisposition::Replace
+                } else {
+                    InstructionDisposition::Execute
+                },
+                observe_block: false,
+            }
+        }
+        unsafe fn restart(_: *mut c_void, _: u64) {}
+        unsafe fn replace(pc: u64, _: u32, ctx: *mut c_void) {
+            let replacement = unsafe { &*ctx.cast::<Replacement<'_>>() };
+            let result = replacement.cpu.check(unsafe {
+                crate::ffi::uc_embedder_retire_a64_replacement(replacement.cpu.raw, pc)
+            });
+            replacement.result.set(Some(result.is_ok() && replacement.cpu.stop().is_ok()));
+        }
+
+        let cpu = crate::test_support::library().open(Model::ArmV8A, 1 << 20).unwrap();
+        cpu.map_zeroed(0x1000, 4096, 7).unwrap();
+        cpu.write_memory(0x1000, &0xd503_201fu32.to_le_bytes()).unwrap();
+        let mut replacement = Replacement { cpu: &cpu, result: Cell::new(None) };
+        unsafe {
+            cpu.translation_hooks(Some(TranslationHooks {
+                classify,
+                restart,
+                data: std::ptr::null_mut(),
+            })).unwrap();
+            cpu.install_hook(Hook::Instruction {
+                range: HookRange::Inclusive { begin: 0x1000, end: 0x1000 },
+                callback: replace,
+                data: (&mut replacement as *mut Replacement<'_>).cast(),
+            }).unwrap();
+        }
+        cpu.run(Run { begin: 0x1000, until: Some(0x1004), watchdog_us: 0, instructions: None })
+            .unwrap();
+        assert_eq!(replacement.result.get(), Some(true));
+        let mut pc = [0; 8];
+        cpu.read_register(Register::Pc, &mut pc).unwrap();
+        assert_eq!(u64::from_le_bytes(pc), 0x1004);
+    }
 
     fn core() -> Core {
         let raw = crate::test_support::library()

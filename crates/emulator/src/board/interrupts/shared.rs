@@ -56,12 +56,14 @@ impl InterruptRegisterPort for RegisterPort {
         value: Option<u64>,
         el3: bool,
         non_secure: bool,
-    ) -> Result<u64, String> {
+    ) -> Result<(u64, bool), String> {
         self.gic.update(|model| {
+            let before = model.software_interrupt_work();
             if model.tracks_processor_security() {
                 model.set_processor_security(self.core, ProcessorSecurity { el3, non_secure })?;
             }
-            model.system(self.core, register, value)
+            let result = model.system(self.core, register, value)?;
+            Ok((result, model.software_interrupt_work() != before))
         })
     }
 }
